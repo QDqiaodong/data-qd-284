@@ -1,16 +1,75 @@
 # Multiline log intake through rotation
 
+## Single-file baseline: `Collector`
+
 `Collector.poll` reads new UTF-8 bytes from an application log and returns structured events. Headers start with `INFO`, `WARN` or `ERROR`, followed by a tab and text. A whitespace-prefixed line belongs to the preceding event. Newlines delimit input, and a partial last line stays pending. The collector holds the open descriptor for the old generation even after rename so it can finish reading continuations from the old producer.
 
 After the application seals the old writer and the caller drains complete lines, `rotate` verifies a replacement inode and emits the last pending event from the old file. It refuses to switch with unread old bytes. Events carry their generation. Malformed lines and byte-limit errors fail the poll without advancing the parser cursor. The single-reader baseline expects trusted, append-only regular files, a rename followed by a replacement, and an explicit handoff. It keeps cursor and partial event state in memory. Copy-truncation and catching multiple rotations that occur before handoff are outside this contract.
 
-The synthetic demo uses temporary files and two real file generations. It first refuses early handoff, then emits `timeout` with `  at backend.read` under generation 0 and `new file` under generation 1.
+## Rotating collector with two consumers: `RotationCollector`
 
-Python 3.9+ on POSIX with the standard library. No packages to install.
+`RotationCollector` keeps several log generations in a bounded retention set and feeds two lanes from one process:
+
+- the **alert** lane receives only complete `ERROR` events, in the order their events were committed, and may jump over an unsealed older generation;
+- the **audit** lane receives every event ordered by generation and source offset and cannot pass an unsealed front generation.
+
+Bodies that still have to be delivered are staged in temporary files inside an exclusive, initially empty `workspace`; a 48 MiB backlog therefore adds only a few MiB of resident memory. Each lane has at most one unacknowledged batch: re-calling `read` replays the same token, offsets and records regardless of the new `limit`. `ack` only confirms the lane's current batch. A generation occupies a retention slot from `attach` until it is sealed and both lanes have acknowledged everything it owes.
+
+```python
+from tail import RotationCollector, RotationError
+
+with RotationCollector(workspace) as collector:
+    generation = collector.attach(active_log)
+    collector.scan(generation)                       # parse complete lines
+    token, records = collector.read('alert')         # (token, ((offset, Event), ...))
+    collector.ack('alert', token)
+```
+
+Rejections carry a machine-readable cause on `RotationError.reason`: `duplicate_source`, `retention_full`, `unread_bytes`, `sealed`, `unknown_generation`, plus `open_error` / `read_failed` for I/O problems.
+
+### When a seal is refused
+
+A half physical line, or any unread byte, makes `seal` fail with `unread_bytes` without moving the cursor. The caller finishes the line through the still-open old writer, drains it with `scan`, and retries:
+
+```python
+try:
+    collector.seal(generation)
+except RotationError as error:
+    assert error.reason == 'unread_bytes'
+    old_writer.write(b'ial\n')       # complete the partial stack frame
+    old_writer.flush()
+    collector.scan(generation)
+    committed = collector.seal(generation)   # 1 commits the tail event, 0 if empty
+```
+
+A failed `scan` (bad header, over-long line or event, read error) is atomic: the cursor, the half-built event and both lanes' deliverable ranges stay at their pre-call state, and batches already handed out remain replayable. Fix the offending bytes and call `scan` again; events keep the source byte offsets they would have had originally.
+
+### When the two lanes acknowledge at different speeds
+
+Each lane progresses independently. A generation is only released after it is sealed **and** both lanes have no outstanding events or batches. Until then a new `attach` can fail with `retention_full`; keep polling/acking the lagging lane and retry the registration:
+
+```python
+audit_token, _ = collector.read('audit')
+collector.ack('audit', audit_token)
+# Alert still owes an ERROR: the slot stays occupied.
+try:
+    collector.attach(new_log)
+except RotationError as error:
+    assert error.reason == 'retention_full'
+alert_token, _ = collector.read('alert')
+collector.ack('alert', alert_token)   # slot frees; the next attach gets the next id
+```
+
+Tokens are lane-scoped: an audit token passed to `ack('alert', ...)` returns `False` and changes nothing.
+
+## Running the examples
+
+The synthetic demos use temporary files and real file generations. Python 3.9+ on POSIX with the standard library, no packages to install.
 
 ```sh
-python3 -m venv .venv
-.venv/bin/python -m pip check
-.venv/bin/python -B -m unittest -v
-.venv/bin/python -B demo.py
+python3 -B -m unittest -v
+python3 -B demo.py             # single-file Collector handoff
+python3 -B demo_rotation.py    # RotationCollector lanes, seal refusal and release
 ```
+
+The acceptance tests in `test_rotation.py` cover rename/unlink handoff, hard-link duplicate detection, atomic failed scans, cross-lane retention and a measured ~48 MiB backlog (peak RSS delta, descriptor count and temporary-data volume are printed).

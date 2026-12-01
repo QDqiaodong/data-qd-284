@@ -105,6 +105,50 @@ The result always carries `status`, `incidents`, `unknown`, `spans` and `size`. 
 
 `scan_coverage` is the standalone way to inspect what can testify before attempting any export; its unknown ranges are identical to the `unknown` field returned by an export. A fresh `BEGIN` always replaces the previous disposition for the same id, including an already completed one, and unknown bytes between two otherwise intact markers still force `interrupted` — paired markers alone never prove evidence.
 
+## Sealed archive replica: `ArchiveReplica`
+
+A sealed log has one local POSIX regular file, a read-only backup copy, and a block manifest of SHA-256 digests captured at sealing time. `ArchiveReplica` turns those three inputs into verified reads and interruptible repairs. Blocks are zero-based, aligned at `block_size` (4/8/16/32/64 KiB), and the last block may be short.
+
+**Fallback reads are not repairs.** `read_at(offset, count)` verifies every *whole* block the request intersects against the sealing digest — damage past the requested slice still fails the block. When a local block mismatches, exactly one whole-block `read_backup(block_offset, block_length)` call is made; the backup block is verified against the same digest before any of its bytes are used. A missing callback, an `OSError`, a non-`bytes` result, a short/over-long read or a digest mismatch raises `ReplicaError(reason='block_unavailable', block=...)` and rejects the entire request; partial results are never returned. Fallback reads leave the committed local coverage untouched, so `local_damage()` keeps reporting the same ranges afterward.
+
+**`repair` commits coverage.** `repair(blocks, *, before_commit=None)` ignores healthy blocks (no backup traffic, no hook), fetches each locally damaged block whole and in ascending order — each at most once, re-verified against the manifest rather than trusted from an earlier fallback read — and commits the whole batch atomically into the exclusive `workspace`. If one block is unavailable the batch is discarded and earlier batches stay intact. A committed repair survives disconnecting the backup, `close()`, and even a hard process exit between staging and commit: reopening recovers without contacting the backup, finishing a batch that passed its commit hook and rolling one back that did not. `local_damage()` uses only the local file plus committed repairs (never the backup), so its merged ranges can be handed straight to `scan_coverage`; the 256-interval input cap of that function does not truncate them.
+
+```python
+from tail import ArchiveReplica, ReplicaError, scan_coverage
+
+def read_backup(block_offset, block_length):
+    return backup_blob[block_offset:block_offset + block_length]
+
+with ArchiveReplica(
+        '/var/log/service.sealed',
+        workspace='/var/lib/replica-work',
+        size=len(backup_blob),
+        block_size=64 * 1024,
+        digests=block_digests,
+        read_backup=read_backup) as replica:
+
+    # Verified read: transparently falls back for damaged blocks, but does
+    # not change local_damage().
+    chunk = replica.read_at(4096, 256)
+
+    # What storage must still fix, independent of the backup.
+    damaged = replica.local_damage()
+    trusted = scan_coverage(replica.read_at,
+                            size=len(backup_blob), damaged=damaged)
+
+    try:
+        repaired = replica.repair((1, 2))
+    except ReplicaError as error:
+        if error.reason == 'block_unavailable':
+            # Block error.block had no verifiable backup copy. Nothing in the
+            # batch committed: fix the backup and retry the same call.
+            repaired = replica.repair((1, 2))
+        else:
+            raise
+```
+
+Workspace usage stays within `block_size` times the union of every block ever repaired and the current batch's damaged blocks, plus 64 KiB of headroom — there is never a second whole-archive copy on the repair disk. `before_commit`, when given, runs once after all backup blocks are verified and staged but before the batch is visible; an exception propagates as-is and restores the pre-batch coverage, and the instance remains usable. Reentrant calls into the replica from the hook are rejected.
+
 ## Running the examples
 
 The synthetic demos use temporary files and real file generations. Python 3.9+ on POSIX with the standard library, no packages to install.
@@ -115,6 +159,7 @@ python3 -B demo.py             # single-file Collector handoff
 python3 -B demo_rotation.py    # RotationCollector lanes, seal refusal and release
 python3 -I demo_evidence.py    # damaged-vs-lossless walkthrough, in Chinese
 python3 -I measure_evidence.py # 48 MiB export: read budget and peak RSS
+python3 -I demo_replica.py     # archive replica: verified reads, repair and crash recovery, in Chinese
 ```
 
-The acceptance tests in `test_rotation.py` cover rename/unlink handoff, hard-link duplicate detection, atomic failed scans, cross-lane retention and a measured ~48 MiB backlog (peak RSS delta, descriptor count and temporary-data volume are printed). The tests in `test_evidence.py` cover damaged-vs-lossless coverage, resynchronisation across gaps, all four incident dispositions, quota and retry semantics, temporary-file cleanup and the read/RSS budgets on a ~48 MiB snapshot.
+The acceptance tests in `test_rotation.py` cover rename/unlink handoff, hard-link duplicate detection, atomic failed scans, cross-lane retention and a measured ~48 MiB backlog (peak RSS delta, descriptor count and temporary-data volume are printed). The tests in `test_evidence.py` cover damaged-vs-lossless coverage, resynchronisation across gaps, all four incident dispositions, quota and retry semantics, temporary-file cleanup and the read/RSS budgets on a ~48 MiB snapshot. The tests in `test_replica.py` cover whole-block verification past the requested slice, every backup failure mode, atomic multi-block repair, `before_commit` rollback, and hard-exit recovery across real subprocesses (`replica_worker.py`) on a ~24 MiB archive, including the workspace byte budget.

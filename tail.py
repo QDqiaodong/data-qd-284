@@ -1,5 +1,8 @@
 """Assemble multiline events while following an application-owned rotating file."""
+import fcntl
+import hashlib
 import io
+import json
 import os
 import re
 import stat as _stat
@@ -68,6 +71,10 @@ __all__ = (
     'EVIDENCE_OVER_BUDGET',
     'scan_coverage',
     'export_evidence',
+    'ArchiveReplica',
+    'ReplicaError',
+    'BLOCK_UNAVAILABLE',
+    'LOCAL_IO',
 )
 
 
@@ -1260,3 +1267,642 @@ def export_evidence(read_at, destination, *, size, damaged, incident_ids,
         'spans': tuple(spans),
         'size': total,
     }
+
+
+# ---------------------------------------------------------------------------
+# Sealed archive replica: verified fallback reads and interruptible repair
+# ---------------------------------------------------------------------------
+
+BLOCK_UNAVAILABLE = 'block_unavailable'
+LOCAL_IO = 'local_io'
+
+_REPLICA_MAX_SIZE = 64 * 1024 * 1024
+_REPLICA_BLOCK_SIZES = frozenset((4096, 8192, 16384, 32768, 65536))
+_REPLICA_MAX_READ = 65536
+_REPLICA_MAX_REPAIR_BLOCKS = 64
+_REPLICA_META = 'meta.json'
+_REPLICA_LOCK = 'lock'
+_REPLICA_REPAIRS = 'repairs'
+_REPLICA_STAGING = 'staging'
+_REPLICA_PENDING = 'pending.json'
+_REPLICA_COMMIT = 'commit.json'
+_REPLICA_WORK_FILES = frozenset((
+    _REPLICA_META, _REPLICA_LOCK, _REPLICA_REPAIRS,
+    _REPLICA_STAGING, _REPLICA_PENDING, _REPLICA_COMMIT,
+))
+_HEX64_RE = re.compile(r'^[0-9a-f]{64}\Z')
+
+
+class ReplicaError(OSError):
+    """Named rejection raised by :class:`ArchiveReplica`.
+
+    ``reason`` is :data:`BLOCK_UNAVAILABLE` when no valid backup block could
+    be obtained (``block`` then names the failing block number), or
+    :data:`LOCAL_IO` for a failure touching the local archive or the
+    workspace.
+    """
+
+    def __init__(self, reason, message=None, *, block=None):
+        super().__init__(message or reason)
+        self.reason = reason
+        self.block = block
+
+
+def _fsync_dir(path):
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+class ArchiveReplica:
+    """Local copy of a sealed archive with a verified read-only backup.
+
+    Every byte is addressed in zero-based blocks whose SHA-256 digests were
+    captured at sealing time. A read verifies every whole block it touches:
+    the local copy wins when its digest matches, otherwise the backup is
+    asked for the full block and its bytes are verified against the same
+    digest before use. Fallback reads never change the committed local
+    coverage; :meth:`repair` commits verified backup blocks into the
+    exclusive *workspace* so they survive disconnecting the backup and even
+    a process exit between staging and commit.
+    """
+
+    def __init__(self, local_path, *, workspace, size, block_size, digests,
+                 read_backup=None):
+        if isinstance(size, bool) or not isinstance(size, int):
+            raise ValueError('size must be an int')
+        if not 1 <= size <= _REPLICA_MAX_SIZE:
+            raise ValueError('size must be between 1 and 64 MiB')
+        if (isinstance(block_size, bool)
+                or not isinstance(block_size, int)
+                or block_size not in _REPLICA_BLOCK_SIZES):
+            raise ValueError('block_size must be 4, 8, 16, 32 or 64 KiB')
+        if not isinstance(digests, (tuple, list)):
+            raise ValueError('digests must be a tuple or list of hex strings')
+        block_count = (size + block_size - 1) // block_size
+        if len(digests) != block_count:
+            raise ValueError('digest count must equal the block count')
+        digest_tuple = tuple(digests)
+        for digest in digest_tuple:
+            if not isinstance(digest, str) or not _HEX64_RE.match(digest):
+                raise ValueError('each digest must be a 64-char lowercase '
+                                 'hex SHA-256 string')
+        if read_backup is not None and not callable(read_backup):
+            raise ValueError('read_backup must be callable or None')
+        local_path = os.fspath(local_path)
+        if not isinstance(local_path, str):
+            raise ValueError('local_path must be a path-like object')
+        workspace = os.fspath(workspace)
+        if not isinstance(workspace, str):
+            raise ValueError('workspace must be a path-like object')
+        if not os.path.isdir(workspace):
+            raise ValueError('workspace must be an existing directory')
+        try:
+            st = os.stat(local_path)
+        except OSError as error:
+            raise ReplicaError(LOCAL_IO, str(error)) from error
+        if not _stat.S_ISREG(st.st_mode):
+            raise ValueError('local archive must be a POSIX regular file')
+        if st.st_size != size:
+            raise ValueError('local archive size does not match size')
+
+        self._local_path = local_path
+        self._workspace = workspace
+        self._size = size
+        self._block_size = block_size
+        self._block_count = block_count
+        self._digests = digest_tuple
+        self._read_backup = read_backup
+        self._repairs_dir = os.path.join(workspace, _REPLICA_REPAIRS)
+        self._staging_dir = os.path.join(workspace, _REPLICA_STAGING)
+        self._pending_path = os.path.join(workspace, _REPLICA_PENDING)
+        self._commit_path = os.path.join(workspace, _REPLICA_COMMIT)
+        self._meta_path = os.path.join(workspace, _REPLICA_META)
+        self._lock_path = os.path.join(workspace, _REPLICA_LOCK)
+        self._closed = False
+        self._busy = False
+        self._lock_fd = None
+        self._local_fd = None
+
+        try:
+            # An exclusive lock enforces the single-live-instance contract.
+            self._lock_fd = os.open(self._lock_path,
+                                    os.O_RDWR | os.O_CREAT, 0o600)
+            try:
+                fcntl.flock(self._lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as error:
+                raise RuntimeError('another ArchiveReplica instance is open '
+                                   'on this workspace') from error
+
+            entries = set(os.listdir(workspace))
+            entries.discard(_REPLICA_LOCK)
+            # A hard exit between a temp file's close and its atomic replace
+            # can leave our own write residue behind.
+            for name in list(entries):
+                if name.endswith('.tmp'):
+                    try:
+                        os.unlink(os.path.join(workspace, name))
+                    except FileNotFoundError:
+                        pass
+                    entries.discard(name)
+            if not entries:
+                os.mkdir(self._repairs_dir)
+                os.mkdir(self._staging_dir)
+                _fsync_dir(workspace)
+                self._write_meta()
+            else:
+                unknown = entries.difference(_REPLICA_WORK_FILES)
+                if unknown:
+                    raise ValueError('workspace contains foreign files: %r'
+                                     % sorted(unknown))
+                if not os.path.isdir(self._repairs_dir) or \
+                        not os.path.isdir(self._staging_dir):
+                    raise ValueError('workspace layout is not an archive '
+                                     'replica workspace')
+                self._recover()
+                self._check_meta()
+
+            self._local_fd = os.open(local_path, os.O_RDONLY)
+        except ReplicaError:
+            self._release_lock()
+            raise
+        except ValueError:
+            self._release_lock()
+            raise
+        except OSError as error:
+            self._release_lock()
+            raise ReplicaError(LOCAL_IO, str(error)) from error
+
+    # -- context management ------------------------------------------------
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *error):
+        self.close()
+
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        if self._local_fd is not None:
+            try:
+                os.close(self._local_fd)
+            except OSError:
+                pass
+            self._local_fd = None
+        self._release_lock()
+
+    def _release_lock(self):
+        if self._lock_fd is not None:
+            try:
+                fcntl.flock(self._lock_fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                os.close(self._lock_fd)
+            except OSError:
+                pass
+            self._lock_fd = None
+
+    def _require_open(self):
+        if self._closed:
+            raise RuntimeError('ArchiveReplica is closed')
+        if self._busy:
+            raise RuntimeError('re-entrant use of ArchiveReplica is not '
+                               'allowed')
+
+    # -- workspace metadata and crash recovery -----------------------------
+
+    def _digest_hash(self):
+        digest = hashlib.sha256()
+        for value in self._digests:
+            digest.update(value.encode('ascii'))
+            digest.update(b'\n')
+        return digest.hexdigest()
+
+    def _meta_payload(self):
+        return {
+            'local_path': self._local_path,
+            'size': self._size,
+            'block_size': self._block_size,
+            'block_count': self._block_count,
+            'digest_hash': self._digest_hash(),
+        }
+
+    def _write_meta(self):
+        tmp_path = self._meta_path + '.tmp'
+        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, json.dumps(self._meta_payload(),
+                                    sort_keys=True).encode('utf-8'))
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp_path, self._meta_path)
+        _fsync_dir(self._workspace)
+
+    def _check_meta(self):
+        try:
+            with open(self._meta_path, 'r', encoding='utf-8') as handle:
+                payload = json.load(handle)
+        except (OSError, ValueError) as error:
+            raise ReplicaError(LOCAL_IO,
+                               'workspace metadata is unreadable: %s' % error) \
+                from error
+        if payload != self._meta_payload():
+            raise ValueError('workspace was sealed for a different archive')
+
+    def _recover(self):
+        """Roll back or finish a batch left by an interrupted process.
+
+        Recovery uses only the local file and workspace; the backup is never
+        contacted. The two crash windows are told apart by two durable
+        markers: ``pending.json`` appears once the whole batch is staged and
+        synced (before the commit hook), ``commit.json`` appears only after
+        the hook succeeds and immediately before the renames that publish the
+        batch. A staged batch without the commit marker therefore represents
+        a pre-hook interruption and is rolled back; a batch carrying the
+        marker is finished, even if some renames already happened.
+        """
+        pending_blocks = self._read_batch_record(self._pending_path)
+        commit_blocks = self._read_batch_record(self._commit_path)
+
+        staged = set()
+        if os.path.isdir(self._staging_dir):
+            try:
+                for name in os.listdir(self._staging_dir):
+                    if not name.isdigit():
+                        raise ReplicaError(
+                            LOCAL_IO, 'foreign staging file: %s' % name)
+                    staged.add(int(name))
+            except OSError as error:
+                raise ReplicaError(LOCAL_IO, str(error)) from error
+
+        if commit_blocks is not None:
+            # Commit intent was published: every block must be recoverable
+            # either still staged or already renamed into repairs/.
+            missing = [block for block in commit_blocks
+                       if block not in staged
+                       and not os.path.exists(self._repair_path(block))]
+            if missing:
+                raise ReplicaError(
+                    LOCAL_IO,
+                    'committed batch blocks are missing after interruption: '
+                    '%r' % missing)
+            for block in commit_blocks:
+                if block in staged:
+                    os.replace(os.path.join(self._staging_dir, str(block)),
+                               self._repair_path(block))
+            _fsync_dir(self._repairs_dir)
+            self._clear_staging()
+            self._unlink_quiet(self._pending_path)
+            _fsync_dir(self._workspace)
+            self._unlink_quiet(self._commit_path)
+            _fsync_dir(self._workspace)
+            return
+
+        # No commit marker: the batch never passed its hook, so restore the
+        # pre-batch local coverage using only local/workspace state.
+        self._discard_batch(pending_blocks or sorted(staged))
+
+    @staticmethod
+    def _unlink_quiet(path):
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+
+    def _read_batch_record(self, path):
+        if not os.path.exists(path):
+            return None
+        try:
+            with open(path, 'r', encoding='utf-8') as handle:
+                payload = json.load(handle)
+            blocks = payload.get('blocks')
+        except (OSError, ValueError) as error:
+            raise ReplicaError(LOCAL_IO,
+                               'batch record %s is unreadable: %s'
+                               % (path, error)) from error
+        if (not isinstance(blocks, list) or not blocks
+                or any(isinstance(b, bool) or not isinstance(b, int)
+                       for b in blocks)
+                or len(set(blocks)) != len(blocks)):
+            raise ReplicaError(LOCAL_IO, 'batch record %s is corrupt' % path)
+        return tuple(blocks)
+
+    def _clear_staging(self):
+        for name in os.listdir(self._staging_dir):
+            os.unlink(os.path.join(self._staging_dir, name))
+        _fsync_dir(self._staging_dir)
+
+    def _repair_path(self, block):
+        return os.path.join(self._repairs_dir, str(block))
+
+    # -- verified block access ---------------------------------------------
+
+    def _block_length(self, block):
+        start = block * self._block_size
+        return min(self._block_size, self._size - start)
+
+    def _read_exact(self, fd, length, offset):
+        chunks = []
+        remaining = length
+        position = offset
+        while remaining > 0:
+            chunk = os.pread(fd, remaining, position)
+            if not chunk:
+                raise ReplicaError(LOCAL_IO,
+                                   'local data ended before the expected length')
+            chunks.append(chunk)
+            remaining -= len(chunk)
+            position += len(chunk)
+        return b''.join(chunks)
+
+    def _matches(self, block, data):
+        return hashlib.sha256(data).hexdigest() == self._digests[block]
+
+    def _read_local_block(self, block):
+        start = block * self._block_size
+        return self._read_exact(self._local_fd, self._block_length(block),
+                                start)
+
+    def _read_repair_block(self, block):
+        path = self._repair_path(block)
+        try:
+            fd = os.open(path, os.O_RDONLY)
+        except FileNotFoundError:
+            return None
+        except OSError as error:
+            raise ReplicaError(LOCAL_IO, str(error)) from error
+        try:
+            length = self._block_length(block)
+            data = self._read_exact(fd, length, 0)
+            # A repair file must hold exactly the block; trailing bytes would
+            # mean the workspace itself is corrupt.
+            if os.pread(fd, 1, length):
+                raise ReplicaError(LOCAL_IO,
+                                   'repair file for block %d has trailing '
+                                   'bytes' % block)
+        finally:
+            os.close(fd)
+        if not self._matches(block, data):
+            raise ReplicaError(LOCAL_IO,
+                               'committed repair for block %d is corrupt'
+                               % block)
+        return data
+
+    def _backup_block(self, block):
+        """Fetch and verify one whole block from the backup callback."""
+        if self._read_backup is None:
+            raise ReplicaError(BLOCK_UNAVAILABLE,
+                               'no read_backup callback is configured',
+                               block=block)
+        length = self._block_length(block)
+        try:
+            data = self._read_backup(block * self._block_size, length)
+        except ReplicaError:
+            raise
+        except OSError as error:
+            raise ReplicaError(BLOCK_UNAVAILABLE, str(error),
+                               block=block) from error
+        if not isinstance(data, bytes) or len(data) != length \
+                or not self._matches(block, data):
+            raise ReplicaError(BLOCK_UNAVAILABLE,
+                               'backup block %d failed verification' % block,
+                               block=block)
+        return data
+
+    def _effective_block(self, block):
+        """Return verified bytes for *block* from the committed local coverage.
+
+        A committed workspace repair wins over the local archive; otherwise
+        the archive block itself must match the sealing digest.
+        """
+        repaired = self._read_repair_block(block)
+        if repaired is not None:
+            return repaired
+        data = self._read_local_block(block)
+        if not self._matches(block, data):
+            return None
+        return data
+
+    # -- public reads -------------------------------------------------------
+
+    def read_at(self, offset, count):
+        """Return exactly *count* original archive bytes at *offset*.
+
+        Every whole block intersected by the request is verified first. A
+        local mismatch makes one whole-block backup request; if the backup
+        cannot supply a verified block the entire read is rejected with
+        :class:`ReplicaError` rather than returning a partial result.
+        """
+        self._require_open()
+        if isinstance(offset, bool) or not isinstance(offset, int) \
+                or offset < 0:
+            raise ValueError('offset must be a non-negative int')
+        if isinstance(count, bool) or not isinstance(count, int) \
+                or not 1 <= count <= _REPLICA_MAX_READ:
+            raise ValueError('count must be between 1 and 65536')
+        if offset + count > self._size:
+            raise ValueError('read reaches past the archive')
+
+        first = offset // self._block_size
+        last = (offset + count - 1) // self._block_size
+        pieces = []
+        try:
+            for block in range(first, last + 1):
+                data = self._effective_block(block)
+                if data is None:
+                    # One whole-block backup request, verified against the
+                    # sealing digest before any of its bytes are used.
+                    data = self._backup_block(block)
+                block_start = block * self._block_size
+                piece_start = max(offset, block_start) - block_start
+                piece_end = min(offset + count,
+                                block_start + len(data)) - block_start
+                pieces.append(data[piece_start:piece_end])
+        except ReplicaError:
+            raise
+        except OSError as error:
+            raise ReplicaError(LOCAL_IO, str(error)) from error
+        result = b''.join(pieces)
+        if len(result) != count:
+            raise ReplicaError(LOCAL_IO, 'short assembled read')
+        return result
+
+    def local_damage(self):
+        """Return merged half-open byte ranges of damaged local blocks.
+
+        The verdict uses only the local archive plus committed workspace
+        repairs; the backup is never contacted, so the result describes what
+        remains unreadable after the backup is disconnected.
+        """
+        self._require_open()
+        ranges = []
+        try:
+            for block in range(self._block_count):
+                if self._effective_block(block) is None:
+                    start = block * self._block_size
+                    ranges.append((start,
+                                   min(start + self._block_size, self._size)))
+        except ReplicaError:
+            raise
+        except OSError as error:
+            raise ReplicaError(LOCAL_IO, str(error)) from error
+        return tuple(_merge_ranges(ranges))
+
+    # -- repair -------------------------------------------------------------
+
+    def repair(self, blocks, *, before_commit=None):
+        """Commit verified backup blocks for the locally damaged *blocks*.
+
+        Healthy blocks are skipped without contacting the backup. Damaged
+        blocks are requested whole and in ascending order, each at most once,
+        and every backup block is re-verified against the sealing digest.
+        The batch commits atomically: if any block is unavailable nothing in
+        the batch becomes visible, while earlier committed batches stay
+        intact. Returns the ascending tuple of block numbers actually
+        repaired.
+        """
+        self._require_open()
+        if before_commit is not None and not callable(before_commit):
+            raise ValueError('before_commit must be callable or None')
+        if not isinstance(blocks, (tuple, list)):
+            raise ValueError('blocks must be a tuple or list of block numbers')
+        if not 1 <= len(blocks) <= _REPLICA_MAX_REPAIR_BLOCKS:
+            raise ValueError('between 1 and 64 blocks may be repaired at once')
+        requested = tuple(blocks)
+        if any(isinstance(b, bool) or not isinstance(b, int)
+               for b in requested):
+            raise ValueError('block numbers must be ints')
+        if any(not 0 <= b < self._block_count for b in requested):
+            raise ValueError('block numbers must be valid for this archive')
+        if len(set(requested)) != len(requested):
+            raise ValueError('block numbers must be unique')
+
+        self._busy = True
+        try:
+            damaged = []
+            try:
+                for block in sorted(set(requested)):
+                    if self._effective_block(block) is None:
+                        damaged.append(block)
+            except ReplicaError:
+                raise
+            except OSError as error:
+                raise ReplicaError(LOCAL_IO, str(error)) from error
+
+            if not damaged:
+                # Nothing to do: no backup traffic, no callback.
+                return ()
+
+            try:
+                for block in damaged:
+                    # Re-verified now; an earlier fallback read cannot vouch
+                    # for a repair and stale staged bytes are never reused.
+                    data = self._backup_block(block)
+                    self._stage_block(block, data)
+
+                self._write_batch_record(self._pending_path, damaged)
+                # Everything needed by the batch is now durable and the
+                # batch is still fully uncommitted.
+                if before_commit is not None:
+                    before_commit()
+                # Publish commit intent only after the hook: this is the
+                # durable boundary between "roll back" and "finish".
+                self._write_batch_record(self._commit_path, damaged)
+                self._commit_batch(damaged)
+            except BaseException:
+                # Restore the pre-batch local coverage before propagating.
+                # An exception from before_commit reaches the caller as-is;
+                # a hard process exit is handled by _recover on next open.
+                self._discard_batch(damaged)
+                raise
+            return tuple(damaged)
+        finally:
+            self._busy = False
+
+    def _stage_block(self, block, data):
+        path = os.path.join(self._staging_dir, str(block))
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                view = memoryview(data)
+                while view:
+                    written = os.write(fd, view)
+                    if written <= 0:
+                        raise OSError('short write to repair staging file')
+                    view = view[written:]
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            _fsync_dir(self._staging_dir)
+        except OSError as error:
+            raise ReplicaError(LOCAL_IO, str(error)) from error
+
+    def _write_batch_record(self, path, blocks):
+        tmp_path = path + '.tmp'
+        try:
+            fd = os.open(tmp_path,
+                         os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                os.write(fd, json.dumps({'blocks': list(blocks)},
+                                        sort_keys=True).encode('utf-8'))
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            os.replace(tmp_path, path)
+            _fsync_dir(self._workspace)
+        except OSError as error:
+            raise ReplicaError(LOCAL_IO, str(error)) from error
+
+    def _commit_batch(self, blocks):
+        try:
+            for block in blocks:
+                source = os.path.join(self._staging_dir, str(block))
+                target = self._repair_path(block)
+                if not os.path.exists(target):
+                    os.replace(source, target)
+            _fsync_dir(self._repairs_dir)
+            self._clear_staging()
+            # Remove pending first: if the process dies between the two
+            # unlinks, the surviving commit marker still identifies the batch
+            # as committed, so recovery re-runs the idempotent finish instead
+            # of rolling the committed repairs back.
+            self._unlink_quiet(self._pending_path)
+            _fsync_dir(self._workspace)
+            self._unlink_quiet(self._commit_path)
+            _fsync_dir(self._workspace)
+        except OSError as error:
+            raise ReplicaError(LOCAL_IO, str(error)) from error
+
+    def _discard_batch(self, blocks):
+        """Best-effort removal of an uncommitted batch's workspace traces."""
+        for block in blocks:
+            for directory in (self._staging_dir, self._repairs_dir):
+                path = os.path.join(directory, str(block))
+                try:
+                    os.unlink(path)
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    pass
+        try:
+            self._clear_staging()
+        except OSError:
+            pass
+        for path in (self._commit_path, self._pending_path):
+            try:
+                os.unlink(path)
+            except FileNotFoundError:
+                pass
+            except OSError:
+                pass
+        try:
+            _fsync_dir(self._staging_dir)
+            _fsync_dir(self._workspace)
+        except OSError:
+            pass

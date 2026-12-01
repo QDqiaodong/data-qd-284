@@ -83,7 +83,613 @@ __all__ = (
     'TRACE_UNKNOWN',
     'calibrate_clocks',
     'correlate_timeouts',
+    'ArchiveRelay',
+    'RelayError',
+    'CONFLICT',
+    'RECEIVER_IO',
 )
+
+
+# ---------------------------------------------------------------------------
+# Sealed-log archive relay: recycle sources, hold out-of-order generations,
+# expose only the consecutive public prefix
+# ---------------------------------------------------------------------------
+
+CONFLICT = 'conflict'
+# invalid_log / retention_full / local_io reuse the constants above.
+RECEIVER_IO = 'receiver_io'
+
+_RELAY_MAX_GENERATION = 31
+_RELAY_MAX_BODY = 4 * 1024 * 1024
+_RELAY_MAX_SLOTS = 2
+_RELAY_WORKSPACE_BUDGET = 2 * _RELAY_MAX_BODY + 64 * 1024
+_RELAY_STATE = 'relay-state.json'
+_RELAY_LOCK = 'relay.lock'
+_RELAY_BODIES = 'bodies'
+_RELAY_TMP_PREFIX = '.retain-'
+_RELAY_READ_CHUNK = 65536
+_RELAY_WORK_FILES = frozenset((_RELAY_STATE, _RELAY_LOCK, _RELAY_BODIES))
+_HEX64_RELAY_RE = re.compile(r'^[0-9a-f]{64}\Z')
+
+
+class RelayError(Exception):
+    """Named rejection raised by :class:`ArchiveRelay`.
+
+    The machine-readable cause is available on the :attr:`reason` attribute:
+    :data:`INVALID_LOG` for a malformed or incomplete sealed log,
+    :data:`CONFLICT` when a generation is re-handed over with different
+    content, :data:`RETENTION_FULL` when both unpublished slots are occupied,
+    :data:`LOCAL_IO` for workspace/source I/O failures and
+    :data:`RECEIVER_IO` for any failure reported by the receiver.
+    """
+
+    def __init__(self, reason, message=None):
+        super().__init__(message or reason)
+        self.reason = reason
+
+
+class ArchiveRelay:
+    """Take over sealed log generations and publish their consecutive prefix.
+
+    ``retain`` validates and keeps a stopped writer's regular file inside the
+    exclusive *workspace*, stages the identical bytes with the *receiver* and
+    only then hands the caller the recycling permit. Generations may arrive in
+    any order; the receiver-side archive becomes visible strictly from
+    generation 0 upwards through :meth:`flush`. Every receiver action is
+    reconciled against the receiver's own durable state on the next call, so a
+    lost ``stage``/``publish`` receipt never triggers a duplicate publication.
+    Obligations survive ``close`` and hard process exits because the bodies and
+    the state record are fsynced inside *workspace* before any receiver call.
+    """
+
+    def __init__(self, workspace, receiver):
+        for name in ('staged', 'stage', 'published', 'publish'):
+            if not callable(getattr(receiver, name, None)):
+                raise ValueError('receiver must implement %s()' % name)
+        workspace = os.fspath(workspace)
+        if not isinstance(workspace, str):
+            raise ValueError('workspace must be a path-like object')
+        if not os.path.isdir(workspace):
+            raise ValueError('workspace must be an existing directory')
+        self._workspace = workspace
+        self._receiver = receiver
+        self._bodies_dir = os.path.join(workspace, _RELAY_BODIES)
+        self._state_path = os.path.join(workspace, _RELAY_STATE)
+        self._lock_path = os.path.join(workspace, _RELAY_LOCK)
+        self._closed = False
+
+        try:
+            # An exclusive lock enforces the single-live-instance contract.
+            self._lock_fd = os.open(self._lock_path,
+                                    os.O_RDWR | os.O_CREAT, 0o600)
+            try:
+                fcntl.flock(self._lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as error:
+                os.close(self._lock_fd)
+                self._lock_fd = None
+                raise RuntimeError(
+                    'another ArchiveRelay instance is open on this workspace'
+                ) from error
+
+            entries = set(os.listdir(workspace))
+            entries.discard(_RELAY_LOCK)
+            if not entries:
+                os.mkdir(self._bodies_dir)
+                _fsync_dir(workspace)
+                self._state = []
+                self._write_state()
+            else:
+                unknown = entries.difference(_RELAY_WORK_FILES)
+                if unknown:
+                    raise ValueError('workspace contains foreign files: %r'
+                                     % sorted(unknown))
+                if not os.path.isdir(self._bodies_dir):
+                    raise ValueError('workspace layout is not an archive '
+                                     'relay workspace')
+                self._state = self._recover()
+        except RelayError:
+            self._release_lock()
+            raise
+        except ValueError:
+            self._release_lock()
+            raise
+        except OSError as error:
+            self._release_lock()
+            raise RelayError(LOCAL_IO, str(error)) from error
+
+    # -- context management ------------------------------------------------
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *error):
+        self.close()
+
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        self._release_lock()
+
+    def _release_lock(self):
+        lock_fd = getattr(self, '_lock_fd', None)
+        if lock_fd is not None:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                os.close(lock_fd)
+            except OSError:
+                pass
+            self._lock_fd = None
+
+    def _require_open(self):
+        if self._closed:
+            raise RuntimeError('ArchiveRelay is closed')
+
+    # -- durable state and crash recovery ----------------------------------
+
+    def _recover(self):
+        """Reload retained generations and reconcile them with body files."""
+        try:
+            body_names = set(os.listdir(self._bodies_dir))
+            # Hard exits can leave our own staging temp files behind.
+            for name in list(body_names):
+                if name.startswith(_RELAY_TMP_PREFIX):
+                    self._unlink_quiet(os.path.join(self._bodies_dir, name))
+                    body_names.discard(name)
+            try:
+                with open(self._state_path, 'r', encoding='utf-8') as handle:
+                    document = json.load(handle)
+            except FileNotFoundError:
+                document = {'version': 1, 'retained': []}
+        except OSError as error:
+            raise RelayError(LOCAL_IO, str(error)) from error
+        except ValueError as error:
+            raise RelayError(LOCAL_IO,
+                             'relay state is unreadable: %s' % error) from error
+        if not isinstance(document, dict):
+            raise RelayError(LOCAL_IO, 'relay state is corrupt')
+        payload = document.get('retained')
+        if not isinstance(payload, list):
+            raise RelayError(LOCAL_IO, 'relay state is corrupt')
+        state = []
+        referenced = set()
+        for record in payload:
+            try:
+                generation = record['generation']
+                size = record['size']
+                digest = record['sha256']
+                body_name = record['body']
+            except (KeyError, TypeError) as error:
+                raise RelayError(LOCAL_IO,
+                                 'relay state record is corrupt') from error
+            if (isinstance(generation, bool)
+                    or not isinstance(generation, int)
+                    or not 0 <= generation <= _RELAY_MAX_GENERATION
+                    or isinstance(size, bool) or not isinstance(size, int)
+                    or not 1 <= size <= _RELAY_MAX_BODY
+                    or not isinstance(digest, str)
+                    or not _HEX64_RELAY_RE.match(digest)
+                    or not isinstance(body_name, str)
+                    or os.path.dirname(body_name)):
+                raise RelayError(LOCAL_IO, 'relay state record is corrupt')
+            body_path = os.path.join(self._bodies_dir, body_name)
+            if body_name not in body_names:
+                raise RelayError(LOCAL_IO,
+                                 'retained body for generation %d is missing'
+                                 % generation)
+            try:
+                actual_size, actual_digest = _hash_file(body_path)
+            except OSError as error:
+                raise RelayError(LOCAL_IO, str(error)) from error
+            if actual_size != size or actual_digest != digest:
+                raise RelayError(LOCAL_IO,
+                                 'retained body for generation %d is corrupt'
+                                 % generation)
+            referenced.add(body_name)
+            state.append({
+                'generation': generation,
+                'size': size,
+                'sha256': digest,
+                'body': body_name,
+            })
+        # Body files without a state record are crash residue: remove them.
+        for body_name in body_names.difference(referenced):
+            self._unlink_quiet(os.path.join(self._bodies_dir, body_name))
+        return state
+
+    def _write_state(self):
+        tmp_path = self._state_path + '.tmp'
+        try:
+            fd = os.open(tmp_path,
+                         os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                os.write(fd, json.dumps(
+                    {'version': 1, 'retained': self._state},
+                    sort_keys=True).encode('utf-8'))
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            os.replace(tmp_path, self._state_path)
+            _fsync_dir(self._workspace)
+        except OSError as error:
+            self._unlink_quiet(tmp_path)
+            raise RelayError(LOCAL_IO, str(error)) from error
+
+    @staticmethod
+    def _unlink_quiet(path):
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            pass
+
+    def _record(self, generation):
+        for record in self._state:
+            if record['generation'] == generation:
+                return record
+        return None
+
+    def _workspace_used(self):
+        total = 0
+        for root, _dirs, files in os.walk(self._workspace):
+            for name in files:
+                total += os.lstat(os.path.join(root, name)).st_size
+        return total
+
+    # -- receiver reconciliation -------------------------------------------
+
+    def _receiver_published(self):
+        try:
+            published = self._receiver.published()
+        except OSError as error:
+            raise RelayError(RECEIVER_IO, str(error)) from error
+        if not isinstance(published, dict):
+            raise RelayError(RECEIVER_IO,
+                             'receiver.published() must return a dict')
+        for generation, identity in published.items():
+            self._check_identity(generation, identity)
+        return published
+
+    def _receiver_staged(self, generation):
+        try:
+            identity = self._receiver.staged(generation)
+        except OSError as error:
+            raise RelayError(RECEIVER_IO, str(error)) from error
+        if identity is not None:
+            self._check_identity(generation, identity)
+        return identity
+
+    @staticmethod
+    def _check_identity(generation, identity):
+        if (not isinstance(identity, tuple) or len(identity) != 2
+                or isinstance(identity[0], bool)
+                or not isinstance(identity[0], int)
+                or not isinstance(identity[1], str)
+                or not _HEX64_RELAY_RE.match(identity[1])):
+            raise RelayError(RECEIVER_IO,
+                             'receiver returned an illegal identity for '
+                             'generation %r' % (generation,))
+
+    def _reconcile(self):
+        """Drop local obligations the receiver has already published.
+
+        Returns the receiver's current ``{generation: (size, sha256)}`` public
+        map. A publication whose receipt was lost is detected here, so its
+        generation is never published again and frees its retention slot.
+        """
+        published = self._receiver_published()
+        kept = []
+        changed = False
+        for record in self._state:
+            generation = record['generation']
+            if generation in published:
+                identity = (record['size'], record['sha256'])
+                if published[generation] != identity:
+                    # The relay only ever publishes the retained identity; a
+                    # mismatch means the durable chain has been tampered with.
+                    raise RelayError(LOCAL_IO,
+                                     'receiver published a foreign body for '
+                                     'generation %d' % generation)
+                self._unlink_quiet(
+                    os.path.join(self._bodies_dir, record['body']))
+                changed = True
+            else:
+                kept.append(record)
+        if changed:
+            self._state = kept
+            self._write_state()
+        return published
+
+    def _ensure_staged(self, record):
+        """Make sure the receiver fully holds *record*'s body, unpublish-safe.
+
+        A prior ``stage`` whose receipt was lost but whose object survived is
+        detected through ``staged`` and is not staged a second time.
+        """
+        generation = record['generation']
+        identity = (record['size'], record['sha256'])
+        staged_identity = self._receiver_staged(generation)
+        if staged_identity == identity:
+            return
+        body_path = os.path.join(self._bodies_dir, record['body'])
+        try:
+            fd = os.open(body_path, os.O_RDONLY)
+        except OSError as error:
+            raise RelayError(LOCAL_IO, str(error)) from error
+        try:
+            def read_at(offset, count):
+                return _pread_exact(fd, offset, count)
+
+            try:
+                self._receiver.stage(generation, record['size'],
+                                     record['sha256'], read_at)
+            except OSError as error:
+                # The object may already have been fully kept: the next call
+                # reconciles through staged() instead of assuming failure.
+                raise RelayError(RECEIVER_IO, str(error)) from error
+        finally:
+            os.close(fd)
+
+    # -- retention ----------------------------------------------------------
+
+    def retain(self, generation, path):
+        """Take over one sealed log file and return its ``(size, sha256)``.
+
+        The returned permit allows the caller to recycle the source immediately,
+        even before the generation is public. A same-body re-handover returns
+        the same permit; a different valid body for a known generation raises
+        :data:`CONFLICT` without touching the archived body. Nothing is
+        published here.
+        """
+        self._require_open()
+        if isinstance(generation, bool) or not isinstance(generation, int) \
+                or not 0 <= generation <= _RELAY_MAX_GENERATION:
+            raise ValueError('generation must be an int between 0 and 31')
+        path = os.fspath(path)
+        if not isinstance(path, str):
+            raise ValueError('path must be a path-like object')
+        try:
+            stat_result = os.stat(path)
+        except OSError as error:
+            raise RelayError(LOCAL_IO, str(error)) from error
+        if not _stat.S_ISREG(stat_result.st_mode):
+            raise ValueError('source must be a POSIX regular file')
+        if not 1 <= stat_result.st_size <= _RELAY_MAX_BODY:
+            raise ValueError('source size must be between 1 byte and 4 MiB')
+
+        # Pass one: validate the sealed-log syntax and learn the identity.
+        # No workspace bytes are written until the retention decision is made,
+        # so a full two-slot workspace never spills over its byte budget.
+        identity = self._inspect_source(path, stat_result)
+
+        # Reconcile lost publication receipts before any slot decision.
+        published = self._reconcile()
+        staged_identity = self._receiver_staged(generation)
+        record = self._record(generation)
+
+        if record is not None:
+            if identity != (record['size'], record['sha256']):
+                raise RelayError(CONFLICT,
+                                 'generation %d was retained with different '
+                                 'content' % generation)
+            # Idempotent re-handover: same permit, no new slot, no publication.
+            self._ensure_staged(record)
+            return identity
+
+        if generation in published:
+            if published[generation] != identity:
+                raise RelayError(CONFLICT,
+                                 'generation %d is already published with '
+                                 'different content' % generation)
+            # Already public and persistent at the receiver: no slot, no body.
+            return identity
+
+        if staged_identity is not None and staged_identity != identity:
+            # A foreign unpublished object must stay untouched.
+            raise RelayError(CONFLICT,
+                                 'receiver holds a different staged body for '
+                                 'generation %d' % generation)
+
+        if len(self._state) >= _RELAY_MAX_SLOTS:
+            raise RelayError(RETENTION_FULL,
+                             'both unpublished retention slots are occupied')
+
+        body_name = 'g%d-%s.body' % (generation, identity[1])
+        body_path = os.path.join(self._bodies_dir, body_name)
+        self._adopt_body(path, stat_result, identity, body_path)
+        record = {
+            'generation': generation,
+            'size': identity[0],
+            'sha256': identity[1],
+            'body': body_name,
+        }
+        # The obligation is durable before the receiver is contacted: if the
+        # process exits here, reopening still finds the body and the record.
+        self._state.append(record)
+        self._write_state()
+        if staged_identity != identity:
+            self._ensure_staged(record)
+        return identity
+
+    def _inspect_source(self, path, stat_result):
+        """Stream the source once: sealed-log validation plus SHA-256."""
+        try:
+            fd = os.open(path, os.O_RDONLY)
+        except OSError as error:
+            raise RelayError(LOCAL_IO, str(error)) from error
+        hasher = hashlib.sha256()
+        try:
+            def read_at(offset, count):
+                data = _pread_exact(fd, offset, count)
+                hasher.update(data)
+                return data
+
+            # The sealed-snapshot parser enforces the same UTF-8 grammar, the
+            # 4,096-byte line cap, 16,384-byte event cap and 8,192-header cap.
+            reader = _SnapshotReader(read_at, stat_result.st_size, ())
+            try:
+                events, unknown = _scan_snapshot(reader)
+            except EvidenceError as error:
+                if error.reason == INVALID_LOG:
+                    raise RelayError(INVALID_LOG, str(error)) from error
+                raise RelayError(LOCAL_IO, str(error)) from error
+        except OSError as error:
+            raise RelayError(LOCAL_IO, str(error)) from error
+        finally:
+            os.close(fd)
+        if unknown or not events:
+            # A half physical line at EOF surfaces as an unknown tail range;
+            # an empty file has no complete event.
+            raise RelayError(INVALID_LOG,
+                             'sealed source is incomplete or has no complete '
+                             'event')
+        try:
+            second = os.stat(path)
+        except OSError as error:
+            raise RelayError(LOCAL_IO, str(error)) from error
+        if (second.st_dev, second.st_ino, second.st_size) != \
+                (stat_result.st_dev, stat_result.st_ino, stat_result.st_size):
+            raise RelayError(INVALID_LOG, 'source changed during retain')
+        return stat_result.st_size, hasher.hexdigest()
+
+    def _adopt_body(self, path, stat_result, identity, body_path):
+        """Copy the source into its final body name, re-verifying identity."""
+        size, digest = identity
+        if self._workspace_used() + size > _RELAY_WORKSPACE_BUDGET:
+            raise RelayError(LOCAL_IO, 'workspace byte budget exceeded')
+        try:
+            source_fd = os.open(path, os.O_RDONLY)
+        except OSError as error:
+            raise RelayError(LOCAL_IO, str(error)) from error
+        tmp_fd, tmp_path = tempfile.mkstemp(prefix=_RELAY_TMP_PREFIX,
+                                            dir=self._bodies_dir)
+        hasher = hashlib.sha256()
+        try:
+            position = 0
+            while position < size:
+                chunk = os.pread(source_fd,
+                                 min(_RELAY_READ_CHUNK, size - position),
+                                 position)
+                if not chunk:
+                    raise RelayError(LOCAL_IO,
+                                     'source shrank while its body was copied')
+                view = memoryview(chunk)
+                while view:
+                    written = os.write(tmp_fd, view)
+                    if written <= 0:
+                        raise OSError('short write to relay body file')
+                    view = view[written:]
+                hasher.update(chunk)
+                position += len(chunk)
+                if self._workspace_used() > _RELAY_WORKSPACE_BUDGET:
+                    raise RelayError(LOCAL_IO,
+                                     'workspace byte budget exceeded')
+            if hasher.hexdigest() != digest or position != size:
+                raise RelayError(INVALID_LOG, 'source changed during retain')
+            os.fsync(tmp_fd)
+        except RelayError:
+            self._unlink_quiet(tmp_path)
+            raise
+        except OSError as error:
+            self._unlink_quiet(tmp_path)
+            raise RelayError(LOCAL_IO, str(error)) from error
+        finally:
+            os.close(tmp_fd)
+            os.close(source_fd)
+        try:
+            second = os.stat(path)
+            if (second.st_dev, second.st_ino, second.st_size) != \
+                    (stat_result.st_dev, stat_result.st_ino,
+                     stat_result.st_size):
+                raise RelayError(INVALID_LOG, 'source changed during retain')
+            os.replace(tmp_path, body_path)
+            _fsync_dir(self._bodies_dir)
+        except RelayError:
+            self._unlink_quiet(tmp_path)
+            raise
+        except OSError as error:
+            self._unlink_quiet(tmp_path)
+            raise RelayError(LOCAL_IO, str(error)) from error
+
+    # -- publication --------------------------------------------------------
+
+    def flush(self):
+        """Publish the longest retained consecutive prefix, ascending.
+
+        Returns every generation currently visible at the receiver as an
+        ascending tuple. A missing next generation stops publication while
+        later generations stay hidden; a receiver failure raises
+        :data:`RECEIVER_IO` without withdrawing anything already public and
+        without retrying a publication whose receipt was lost.
+        """
+        self._require_open()
+        published = self._reconcile()
+        retained = {record['generation']: record for record in self._state}
+
+        generation = 0
+        while generation in published:
+            generation += 1
+
+        while generation in retained:
+            record = retained[generation]
+            # Evidence that the exact retained body is fully held before any
+            # publication; a foreign staged object alone never qualifies.
+            self._ensure_staged(record)
+            try:
+                self._receiver.publish(generation, record['size'],
+                                       record['sha256'])
+            except OSError as error:
+                # It may already be public with the receipt lost; the next
+                # flush reconciles through published() instead of republishing.
+                raise RelayError(RECEIVER_IO, str(error)) from error
+            published[generation] = (record['size'], record['sha256'])
+            self._unlink_quiet(
+                os.path.join(self._bodies_dir, record['body']))
+            self._state = [item for item in self._state
+                           if item['generation'] != generation]
+            self._write_state()
+            generation += 1
+            while generation in published:
+                generation += 1
+
+        return tuple(sorted(published))
+
+
+def _pread_exact(fd, offset, count):
+    """Read exactly *count* bytes at *offset*; receiver read_at contract."""
+    if not 1 <= count <= _RELAY_READ_CHUNK:
+        raise RelayError(LOCAL_IO, 'read count outside 1..65536')
+    chunks = []
+    remaining = count
+    position = offset
+    while remaining:
+        chunk = os.pread(fd, remaining, position)
+        if not chunk:
+            raise EvidenceError(READ_FAILED, 'short pread from relay body')
+        chunks.append(chunk)
+        remaining -= len(chunk)
+        position += len(chunk)
+    return b''.join(chunks)
+
+
+def _hash_file(path):
+    hasher = hashlib.sha256()
+    fd = os.open(path, os.O_RDONLY)
+    total = 0
+    try:
+        while True:
+            chunk = os.read(fd, _RELAY_READ_CHUNK)
+            if not chunk:
+                break
+            hasher.update(chunk)
+            total += len(chunk)
+    finally:
+        os.close(fd)
+    return total, hasher.hexdigest()
 
 
 class Collector:

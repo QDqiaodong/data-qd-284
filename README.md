@@ -205,6 +205,52 @@ except TraceError as error:
 
 The function never reads backend bodies, never mutates the caller's probes or indexes, and only touches index positions that could fall in a lookup window, so large indexes stay cheap: the measured three-source run (65,536 positions each, 1,024 timeouts) issues under 55,000 `get` calls against a 210,000 budget and adds under 0.5 MiB of peak RSS. `demo_trace.py` prints the calibration intervals, the matched-to-unknown flip caused by widening only one source's calibration, and the scale-run read/RSS numbers in Chinese.
 
+The tests in `test_relay.py` cover out-of-order takeover with immediate source recycling, hard-exit reopen across real subprocesses (`relay_worker.py`), a `publish` that durably succeeds but loses its receipt (reopen must not republish), a `stage` receipt loss retried with the still-present source, idempotent re-handover, content `conflict`, incomplete/invalid sources, `retention_full` both before and after the front generation goes public while the caller sees the same `receiver_io`, the 8 MiB+64 KiB workspace byte budget with two near-4 MiB bodies, and the rule that a receiver-staged object with no relay takeover record is never published. `demo_relay.py` prints the actually visible generations after source recycling, the real `publish` calls across reopen, and the workspace occupancy in Chinese.
+
+## Sealed-log archive relay: `ArchiveRelay`
+
+`ArchiveRelay` sits between the log-producing service and a durable receiver. Once a writer has stopped, `retain(generation, path)` validates the sealed file with the same UTF-8 grammar and limits used by the forensics lane (4,096-byte physical lines, 16,384-byte events, at most 8,192 event headers, at least one complete event), keeps the bytes in the exclusive `workspace`, and stages the identical body with the receiver. It returns `(size, sha256)` — that return is the recycling permit: the caller may delete the source immediately, even when the generation is not public yet.
+
+Generations are caller-assigned integers `0..31` and may arrive out of order. The receiver-side archive is exposed strictly from generation 0 upwards: `flush()` publishes the longest *consecutive* prefix whose every body is fully held by the receiver, and returns all currently visible generations as an ascending tuple. A missing next generation stops publication while later generations stay hidden. At most two unpublished generations occupy retention slots; a generation already public at the receiver occupies none, even if its publication receipt was previously lost. `retain` never publishes anything.
+
+The receiver only needs four methods — `staged`, `stage`, `published`, `publish` — and may raise `OSError` from any of them. Every action is reconciled against the receiver's own durable state on the next call, so a `stage`/`publish` that took effect but whose receipt was lost is detected through `staged()`/`published()` and never issued again; re-publishing an already public generation is treated as a redundant external action and avoided. Obligations survive `close()` and a hard process exit because body files and the JSON state record are fsynced in the workspace before any receiver call; reopening reconciles and continues without the original source paths.
+
+```python
+from tail import ArchiveRelay, RelayError
+
+# receiver implements staged/stage/published/publish; see
+# relay_support.DirectoryReceiver for a local-directory reference double.
+with ArchiveRelay(workspace, receiver) as relay:
+    size, digest = relay.retain(generation, sealed_log_path)
+    # permit in hand: the source file can be recycled now.
+    visible = relay.flush()      # e.g. (0, 1); later generations stay hidden
+```
+
+Rejections carry a machine-readable cause on `RelayError.reason`: `invalid_log` (a malformed or incomplete sealed log), `conflict` (a generation re-handed over with different valid content; the archived body is preserved), `retention_full` (both unpublished slots occupied), `local_io` (workspace/source I/O failure) and `receiver_io` (any receiver failure). Illegal arguments raise `ValueError`.
+
+### Retrying after `receiver_io` and `retention_full`
+
+On a `receiver_io` failure the action may or may not have taken effect. Do not re-create the source: keep any source whose permit was not received and repeat the *same* call. The relay first queries `staged()`/`published()`, so an action that actually succeeded is recognised rather than repeated, and the retry either returns the same permit (`retain`) or continues the prefix (`flush`). Earlier permits and already public archives are never withdrawn.
+
+```python
+try:
+    permit = relay.retain(generation, sealed_log_path)
+except RelayError as error:
+    if error.reason == 'receiver_io':
+        # Keep the source (no permit yet) and repeat the identical request.
+        permit = relay.retain(generation, sealed_log_path)
+    else:
+        raise
+
+try:
+    relay.flush()
+except RelayError as error:
+    if error.reason == 'receiver_io':
+        relay.flush()   # lost receipts are reconciled; nothing is republished
+```
+
+`retention_full` is not an I/O failure: the two unpublished slots are genuinely occupied. Drain the prefix with `flush()` so the front generations become public and free their slots (retry with the loop above if the receiver is flaky), then repeat the rejected `retain` with the unchanged source. A same-body re-handover of an already retained generation always returns the same permit and never takes a new slot; different content raises `conflict` instead. The workspace keeps the total logical length of every new regular file — including unlinked-but-open files and staging temps — within 8 MiB plus 64 KiB, enough to hold one full body for each of the two slots.
+
 ## Running the examples
 
 The synthetic demos use temporary files and real file generations. Python 3.9+ on POSIX with the standard library, no packages to install.
@@ -217,6 +263,7 @@ python3 -I demo_evidence.py    # damaged-vs-lossless walkthrough, in Chinese
 python3 -I measure_evidence.py # 48 MiB export: read budget and peak RSS
 python3 -I demo_replica.py     # archive replica: verified reads, repair and crash recovery, in Chinese
 python3 -I demo_trace.py       # clock calibration, timeout correlation and scale budgets, in Chinese
+python3 -I demo_relay.py       # archive relay: source recycling, hard-exit reopen and workspace budget, in Chinese
 ```
 
 The acceptance tests in `test_rotation.py` cover rename/unlink handoff, hard-link duplicate detection, atomic failed scans, cross-lane retention and a measured ~48 MiB backlog (peak RSS delta, descriptor count and temporary-data volume are printed). The tests in `test_evidence.py` cover damaged-vs-lossless coverage, resynchronisation across gaps, all four incident dispositions, quota and retry semantics, temporary-file cleanup and the read/RSS budgets on a ~48 MiB snapshot. The tests in `test_replica.py` cover whole-block verification past the requested slice, every backup failure mode, atomic multi-block repair, `before_commit` rollback, and hard-exit recovery across real subprocesses (`replica_worker.py`) on a ~24 MiB archive, including the workspace byte budget. The tests in `test_trace.py` cover probe intersection and contradiction reporting, an independent brute-force oracle over every feasible offset combination (including same-time tie-breaking, closed window/gap endpoints, the stable same-source-gap match and the calibration-driven flip), `read_failed` atomicity and retry, plus the three-source 65,536-position scale run with its 210,000-read and 12 MiB RSS budgets.

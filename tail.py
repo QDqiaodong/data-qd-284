@@ -1,6 +1,7 @@
 """Assemble multiline events while following an application-owned rotating file."""
 import io
 import os
+import re
 import stat as _stat
 import tempfile
 from dataclasses import dataclass
@@ -55,6 +56,18 @@ __all__ = (
     'UNKNOWN_GENERATION',
     'OPEN_ERROR',
     'READ_FAILED',
+    'EvidenceError',
+    'INVALID_LOG',
+    'WRITE_FAILED',
+    'INCIDENT_MISSING',
+    'INCIDENT_OPEN',
+    'INCIDENT_INTERRUPTED',
+    'INCIDENT_CLOSED',
+    'EVIDENCE_WRITTEN',
+    'EVIDENCE_INCOMPLETE',
+    'EVIDENCE_OVER_BUDGET',
+    'scan_coverage',
+    'export_evidence',
 )
 
 
@@ -661,3 +674,589 @@ def _pread(fd, length, offset):
         remaining -= len(chunk)
         position += len(chunk)
     return b''.join(chunks)
+
+
+# ---------------------------------------------------------------------------
+# Sealed, immutable snapshot forensics: coverage checks and evidence export
+# ---------------------------------------------------------------------------
+
+class EvidenceError(Exception):
+    """Rejection raised by :func:`scan_coverage` and :func:`export_evidence`.
+
+    The machine-readable cause is available on the :attr:`reason` attribute.
+    """
+
+    def __init__(self, reason, message=None):
+        super().__init__(message or reason)
+        self.reason = reason
+
+
+INVALID_LOG = 'invalid_log'
+WRITE_FAILED = 'write_failed'
+
+# Reasons shared with the rotation lane.
+# READ_FAILED = 'read_failed' is already defined above.
+
+_SNAPSHOT_MAX_SIZE = 64 * 1024 * 1024
+_SNAPSHOT_MAX_DAMAGED = 256
+_SNAPSHOT_MAX_READ = 65536
+_SNAPSHOT_MAX_LINE = 4096
+_SNAPSHOT_MAX_EVENT = 16384
+_SNAPSHOT_MAX_HEADERS = 8192
+_EXPORT_MAX_IDS = 4
+_EXPORT_MAX_BYTES = 1024 * 1024
+_INCIDENT_ID_RE = re.compile(r'^[A-Za-z0-9_-]{1,32}\Z')
+
+# Status values returned for each requested incident id.
+INCIDENT_MISSING = 'missing'
+INCIDENT_OPEN = 'open'
+INCIDENT_INTERRUPTED = 'interrupted'
+INCIDENT_CLOSED = 'closed'
+
+# Top-level export statuses.
+EVIDENCE_WRITTEN = 'written'
+EVIDENCE_INCOMPLETE = 'evidence_incomplete'
+EVIDENCE_OVER_BUDGET = 'over_budget'
+
+# readline outcome: a complete physical line, an EOF half line, or the end
+# of a readable run where the next source byte belongs to a damaged interval.
+_LINE_FULL = 0
+_LINE_EOF = 1
+_LINE_GAP = 2
+
+
+def _validate_damaged(damaged, size):
+    """Validate the caller-supplied damaged intervals against *size*."""
+    if not isinstance(damaged, (tuple, list)):
+        raise ValueError('damaged must be a tuple or list of intervals')
+    if len(damaged) > _SNAPSHOT_MAX_DAMAGED:
+        raise ValueError('at most 256 damaged intervals are supported')
+    previous_end = 0
+    normalized = []
+    for index, interval in enumerate(damaged):
+        if not isinstance(interval, (tuple, list)) or len(interval) != 2:
+            raise ValueError('each damaged interval must be a (start, end) pair')
+        start, end = interval
+        if isinstance(start, bool) or isinstance(end, bool):
+            raise ValueError('damaged interval bounds must be ints')
+        if not isinstance(start, int) or not isinstance(end, int):
+            raise ValueError('damaged interval bounds must be ints')
+        if start < 0 or end <= start or end > size:
+            raise ValueError('damaged interval %r is outside the source'
+                             % (interval,))
+        if index > 0 and start < previous_end:
+            raise ValueError('damaged intervals must be sorted and non-overlapping')
+        normalized.append((start, end))
+        previous_end = end
+    return normalized
+
+
+def _merge_ranges(ranges):
+    """Merge overlapping or adjacent ``(start, end)`` ranges, sorted by start."""
+    merged = []
+    for start, end in sorted(ranges):
+        if merged and start <= merged[-1][1]:
+            if end > merged[-1][1]:
+                merged[-1] = (merged[-1][0], end)
+        else:
+            merged.append((start, end))
+    return [tuple(span) for span in merged]
+
+
+class _SnapshotReader:
+    """Streaming reader over an immutable snapshot that never serves damaged bytes.
+
+    Reads are bounded to 64 KiB, each trustworthy source byte is requested at
+    most once, and the caller is told when a readable run ends at a damaged
+    boundary instead of at a newline.
+    """
+
+    def __init__(self, read_at, size, damaged):
+        self._read_at = read_at
+        self.size = size
+        self.damaged = damaged
+        self._cursor = 0          # next source byte not yet handed to the parser
+        self._buf = b''
+        self._buf_pos = 0        # read cursor inside _buf
+        self._damage_index = 0
+        self._pending_damage = None   # (start, end) ending the current run
+        self.bytes_requested = 0
+
+    def current_offset(self):
+        """Source offset of the next byte handed to the parser."""
+        return self._cursor - (len(self._buf) - self._buf_pos)
+
+    def _fill(self):
+        """Refill the buffer within the current readable run.
+
+        Returns ``True`` when at least one new byte is available, ``False`` at
+        the end of the run -- either the lossless EOF or the start of a
+        damaged interval. The damaged bytes are never requested; the caller
+        crosses them explicitly with :meth:`next_run`.
+        """
+        if self._buf_pos:
+            self._buf = self._buf[self._buf_pos:]
+            self._buf_pos = 0
+        while not self._buf:
+            if self._cursor >= self.size:
+                return False
+            index = self._damage_index
+            if index < len(self.damaged) and self.damaged[index][0] <= self._cursor:
+                # The run ends at the damaged boundary; remember the interval
+                # so next_run can cross exactly it.
+                self._pending_damage = self.damaged[index]
+                return False
+            limit = min(_SNAPSHOT_MAX_READ, self.size - self._cursor)
+            if index < len(self.damaged):
+                limit = min(limit, self.damaged[index][0] - self._cursor)
+            if limit <= 0:
+                continue
+            try:
+                chunk = self._read_at(self._cursor, limit)
+            except EvidenceError:
+                raise
+            except OSError as error:
+                raise EvidenceError(READ_FAILED, str(error)) from error
+            # The contract requires exactly the requested length; a short read
+            # is a failed read, never a silent EOF.
+            if not isinstance(chunk, bytes) or len(chunk) != limit:
+                raise EvidenceError(READ_FAILED,
+                                    'read_at returned an invalid response')
+            self.bytes_requested += len(chunk)
+            self._cursor += len(chunk)
+            self._buf = chunk
+        return True
+
+    def readline(self):
+        """Return ``(outcome, raw)`` for one physical line or run fragment.
+
+        ``raw`` keeps its trailing newline for complete lines; EOF half lines
+        and fragments ending at a damage boundary omit one. A run that ends
+        exactly on a damaged boundary is reported once as an empty GAP signal
+        so the damaged bytes still enter the unknown region.
+        """
+        if self._buf_pos >= len(self._buf):
+            if not self._fill():
+                if self._pending_damage is not None:
+                    return _LINE_GAP, b''
+                return _LINE_EOF, b''
+        newline = self._buf.find(b'\n', self._buf_pos)
+        if newline >= 0:
+            end = newline + 1
+            raw = self._buf[self._buf_pos:end]
+            self._buf_pos = end
+            return _LINE_FULL, raw
+        raw = self._buf[self._buf_pos:]
+        self._buf_pos = len(self._buf)
+        more = self._fill()
+        if not more:
+            # No further readable byte in this run: lossless EOF ends the
+            # snapshot, otherwise the run is cut by a damaged interval.
+            if self._pending_damage is None and self._cursor >= self.size:
+                return _LINE_EOF, raw
+            return _LINE_GAP, raw
+        # A refill always replaces an exhausted buffer, so keep collecting.
+        outcome, tail = self.readline()
+        return outcome, raw + tail
+
+    def next_run(self):
+        """Cross the damaged interval that ended the current run.
+
+        Returns every damaged interval crossed in this step (adjacent
+        intervals with no trusted byte in between are crossed together).
+        """
+        crossed = []
+        if self._pending_damage is not None:
+            damage_start, damage_end = self._pending_damage
+            crossed.append((damage_start, damage_end))
+            self._cursor = damage_end
+            self._damage_index += 1
+            # Adjacent damaged intervals with no trusted byte in between are
+            # crossed in the same step, matching the merge semantics.
+            while (self._damage_index < len(self.damaged)
+                   and self.damaged[self._damage_index][0] <= damage_end):
+                damage_end = self.damaged[self._damage_index][1]
+                self._cursor = damage_end
+                crossed.append(self.damaged[self._damage_index])
+                self._damage_index += 1
+            self._pending_damage = None
+        self._buf = b''
+        self._buf_pos = 0
+        return tuple(crossed)
+
+
+def _scan_snapshot(reader):
+    """Parse the trustworthy runs of a snapshot into events and unknown bytes.
+
+    Returns ``(events, unknown)`` where each event is
+    ``(start, end, level, content)`` and unknown ranges are merged
+    ``(start, end)`` tuples. Raises :class:`EvidenceError` with reason
+    ``invalid_log`` on any malformed trustworthy complete line or limit breach.
+    """
+    unknown_ranges = []
+    events = []
+    header_count = 0
+
+    # Parser state.
+    # ``resyncing`` is True at the source start and after every damaged run;
+    # it clears on the first trustworthy header. While set, complete lines are
+    # only inspected for a header and otherwise stay unknown.
+    # ``resync_from_damage`` distinguishes damage resync (debris is unknown)
+    # from the source start, where an orphan continuation is an invalid line.
+    resyncing = True
+    resync_from_damage = False
+    pending_start = 0
+    pending_level = None
+    pending_content = None
+    pending_bytes = 0
+    last_line_end = 0          # source offset just past the last complete line
+
+    def mark_unknown(start, end):
+        if end > start:
+            unknown_ranges.append((start, end))
+
+    def commit_pending(end):
+        nonlocal pending_level
+        if pending_level is not None:
+            events.append((pending_start, end, pending_level,
+                           pending_content))
+            pending_level = None
+
+    while True:
+        outcome, raw = reader.readline()
+        if outcome == _LINE_EOF and not raw:
+            break
+        line_end = reader.current_offset()
+        line_start = line_end - len(raw)
+
+        if outcome != _LINE_FULL:
+            if outcome == _LINE_GAP and not raw:
+                # The run ended exactly on a damaged boundary at a complete
+                # line boundary. Any pending event reached its complete-line
+                # end (the resync header case included) and stays trustworthy.
+                commit_pending(last_line_end)
+                for damage_start, damage_end in reader.next_run():
+                    mark_unknown(damage_start, damage_end)
+                resyncing = True
+                resync_from_damage = True
+                continue
+            # Half line at lossless EOF, or a non-empty fragment cut by a
+            # damaged run.
+            fragment_starts_event = (
+                outcome == _LINE_GAP and pending_level is not None
+                and line_start >= last_line_end
+                and not raw[:1].isspace()
+            )
+            if fragment_starts_event:
+                # The damaged fragment begins a new physical header line on a
+                # fresh line, so the pending event already reached its
+                # complete-line end and stays trustworthy; only the fragment
+                # and the damaged bytes are unknown.
+                commit_pending(last_line_end)
+                mark_unknown(line_start, line_end)
+            elif pending_level is not None:
+                # A half line at EOF, or damage inside the open event (a cut
+                # continuation or the event's own header line): the whole
+                # event is unknown from its very first byte.
+                mark_unknown(pending_start, line_end)
+                pending_level = None
+            else:
+                mark_unknown(line_start, line_end)
+            if outcome == _LINE_GAP:
+                # The damaged bytes themselves and everything up to the next
+                # trustworthy header belong to the unknown region.
+                for damage_start, damage_end in reader.next_run():
+                    mark_unknown(damage_start, damage_end)
+                resyncing = True
+                resync_from_damage = True
+            continue
+
+        last_line_end = line_end
+
+        # The 4,096-byte cap applies to complete physical lines everywhere;
+        # fragments cut by damage or by EOF are exempt by contract.
+        if len(raw) > _SNAPSHOT_MAX_LINE:
+            raise EvidenceError(INVALID_LOG, 'physical line exceeds 4096 bytes')
+
+        try:
+            text = raw[:-1].decode('utf-8')
+        except UnicodeError:
+            if resyncing and resync_from_damage:
+                # A header cannot be recovered from this debris line; its
+                # bytes stay unknown rather than poisoning the whole scan.
+                mark_unknown(line_start, line_end)
+                continue
+            raise EvidenceError(INVALID_LOG,
+                                'invalid UTF-8 in trusted line')
+        level, sep, content = text.partition('\t')
+        is_header = bool(sep) and level in _LEVELS
+
+        if is_header:
+            # A new header always ends the previous event at the complete
+            # line boundary. Damage that cut an event open already discarded
+            # it and cleared the pending state, so anything still pending is
+            # trustworthy.
+            commit_pending(line_start)
+            header_count += 1
+            if header_count > _SNAPSHOT_MAX_HEADERS:
+                raise EvidenceError(INVALID_LOG,
+                                    'trusted event header limit reached')
+            pending_start = line_start
+            pending_level = level
+            pending_content = content
+            pending_bytes = len(raw)
+            resyncing = False
+            resync_from_damage = False
+            continue
+
+        is_continuation = text.startswith((' ', '\t'))
+        if resyncing:
+            if not resync_from_damage:
+                # An orphan continuation (or any non-header) at the source
+                # start of a trustworthy region is an illegal line.
+                raise EvidenceError(INVALID_LOG,
+                                    'continuation without an event or invalid header')
+            mark_unknown(line_start, line_end)
+            continue
+        if is_continuation and pending_level is not None:
+            if pending_bytes + len(raw) > _SNAPSHOT_MAX_EVENT:
+                raise EvidenceError(INVALID_LOG,
+                                    'trusted event exceeds 16384 bytes')
+            pending_bytes += len(raw)
+            continue
+        # An unparseable complete line inside a trusted region.
+        raise EvidenceError(INVALID_LOG,
+                            'continuation without an event or invalid header')
+
+    # A lossless EOF on a complete-line boundary commits the tail event at the
+    # last complete line; any trailing half line was already marked unknown.
+    commit_pending(last_line_end)
+
+    return events, tuple(_merge_ranges(unknown_ranges))
+
+
+def scan_coverage(read_at, *, size, damaged):
+    """Return the merged unknown byte ranges of a sealed, damaged snapshot.
+
+    The result is a tuple of ``(start, end)`` ranges, half-open and sorted by
+    source offset. Trustworthy multiline events are parsed with the same
+    UTF-8, level-header and indented-continuation rules as :class:`Collector`.
+    Bytes inside *damaged* are never requested from *read_at*.
+    """
+    if not callable(read_at):
+        raise ValueError('read_at must be callable')
+    if isinstance(size, bool) or not isinstance(size, int):
+        raise ValueError('size must be an int')
+    if not 0 <= size <= _SNAPSHOT_MAX_SIZE:
+        raise ValueError('size must be between 0 and 64 MiB')
+    damaged = _validate_damaged(damaged, size)
+    reader = _SnapshotReader(read_at, size, damaged)
+    _events, unknown = _scan_snapshot(reader)
+    return unknown
+
+
+def _validate_incident_ids(incident_ids):
+    if not isinstance(incident_ids, (tuple, list)):
+        raise ValueError('incident_ids must be a tuple or list')
+    if not 1 <= len(incident_ids) <= _EXPORT_MAX_IDS:
+        raise ValueError('between 1 and 4 incident ids are required')
+    normalized = []
+    seen = set()
+    for incident_id in incident_ids:
+        if not isinstance(incident_id, str):
+            raise ValueError('incident ids must be strings')
+        if not _INCIDENT_ID_RE.match(incident_id):
+            raise ValueError('invalid incident id: %r' % incident_id)
+        if incident_id in seen:
+            raise ValueError('incident ids must be unique')
+        seen.add(incident_id)
+        normalized.append(incident_id)
+    return normalized
+
+
+def _classify_incidents(events, unknown, incident_ids):
+    """Walk events and unknown ranges to classify each requested id.
+
+    Events and unknown ranges are disjoint and both ordered by offset. An
+    unknown range interrupts every disposition still open when it is reached.
+    """
+    state = {
+        incident_id: {'status': INCIDENT_MISSING, 'begin': None, 'end': None}
+        for incident_id in incident_ids
+    }
+    unknown_index = 0
+
+    for start, end, level, content in events:
+        # Consume every unknown range lying wholly before this event. A range
+        # that reaches this event cannot overlap it (events are built only from
+        # trustworthy bytes), so it ends exactly at the event start; any
+        # disposition still open when that range was reached is interrupted.
+        while (unknown_index < len(unknown)
+               and unknown[unknown_index][1] <= start):
+            for record in state.values():
+                if record['status'] == INCIDENT_OPEN:
+                    record['status'] = INCIDENT_INTERRUPTED
+            unknown_index += 1
+        if level not in ('ERROR', 'INFO'):
+            continue
+        verb, sep, incident_id = content.partition(' ')
+        if not sep or ' ' in incident_id or incident_id not in state:
+            continue
+        expected_verb = 'BEGIN' if level == 'ERROR' else 'END'
+        if verb != expected_verb:
+            continue
+        record = state[incident_id]
+        if expected_verb == 'BEGIN':
+            # A fresh BEGIN replaces every earlier disposition, including a
+            # completed one.
+            record['status'] = INCIDENT_OPEN
+            record['begin'] = start
+            record['end'] = None
+        elif record['status'] == INCIDENT_OPEN:
+            # The first matching END after a fresh BEGIN closes it; orphan
+            # ENDs (missing or interrupted dispositions) are ignored.
+            record['status'] = INCIDENT_CLOSED
+            record['end'] = end
+
+    # Unknown ranges after the final event interrupt dispositions that are
+    # still open; an open disposition reaching a clean, complete-line EOF
+    # remains 'open'.
+    while unknown_index < len(unknown):
+        for record in state.values():
+            if record['status'] == INCIDENT_OPEN:
+                record['status'] = INCIDENT_INTERRUPTED
+        unknown_index += 1
+    return state
+
+
+def _read_span(read_at, start, end):
+    """Read one fully trustworthy span; callers guarantee it avoids damage."""
+    pieces = []
+    position = start
+    while position < end:
+        limit = min(_SNAPSHOT_MAX_READ, end - position)
+        try:
+            chunk = read_at(position, limit)
+        except OSError as error:
+            raise EvidenceError(READ_FAILED, str(error)) from error
+        if not isinstance(chunk, bytes) or len(chunk) != limit:
+            raise EvidenceError(READ_FAILED, 'read_at returned an invalid response')
+        pieces.append(chunk)
+        position += len(chunk)
+    return b''.join(pieces)
+
+
+def export_evidence(read_at, destination, *, size, damaged, incident_ids,
+                    max_bytes):
+    """Export raw evidence bytes for the latest disposition of each incident.
+
+    All requested ids must reach the ``closed`` state and the merged span
+    union must fit *max_bytes*; otherwise the destination is left untouched
+    and the status explains why. On success the destination is replaced
+    atomically with the concatenated source bytes.
+    """
+    if not callable(read_at):
+        raise ValueError('read_at must be callable')
+    destination = os.fspath(destination)
+    if not isinstance(destination, str):
+        raise ValueError('destination must be a path-like object')
+    if isinstance(size, bool) or not isinstance(size, int):
+        raise ValueError('size must be an int')
+    if not 0 <= size <= _SNAPSHOT_MAX_SIZE:
+        raise ValueError('size must be between 0 and 64 MiB')
+    if isinstance(max_bytes, bool) or not isinstance(max_bytes, int):
+        raise ValueError('max_bytes must be an int')
+    if not 1 <= max_bytes <= _EXPORT_MAX_BYTES:
+        raise ValueError('max_bytes must be between 1 and 1048576')
+    damaged = _validate_damaged(damaged, size)
+    incident_ids = _validate_incident_ids(incident_ids)
+
+    reader = _SnapshotReader(read_at, size, damaged)
+    events, unknown = _scan_snapshot(reader)
+    state = _classify_incidents(events, unknown, incident_ids)
+    incidents = {incident_id: record['status']
+                 for incident_id, record in state.items()}
+
+    incomplete = any(status != INCIDENT_CLOSED
+                     for status in incidents.values())
+    if incomplete:
+        return {
+            'status': EVIDENCE_INCOMPLETE,
+            'incidents': incidents,
+            'unknown': unknown,
+            'spans': (),
+            'size': 0,
+        }
+
+    spans = _merge_ranges([(record['begin'], record['end'])
+                           for record in state.values()])
+    total = sum(end - start for start, end in spans)
+    if total > max_bytes:
+        return {
+            'status': EVIDENCE_OVER_BUDGET,
+            'incidents': incidents,
+            'unknown': unknown,
+            'spans': tuple(spans),
+            'size': total,
+        }
+
+    destination_dir = os.path.dirname(destination) or '.'
+    tmp_fd = None
+    tmp_path = None
+    try:
+        try:
+            tmp_fd, tmp_path = tempfile.mkstemp(prefix='.evidence-',
+                                                dir=destination_dir)
+        except OSError as error:
+            raise EvidenceError(WRITE_FAILED, str(error)) from error
+        written = 0
+        for start, end in spans:
+            data = _read_span(read_at, start, end)
+            try:
+                view = memoryview(data)
+                while view:
+                    count = os.write(tmp_fd, view)
+                    if count <= 0:
+                        raise OSError('short write to evidence staging file')
+                    view = view[count:]
+            except OSError as error:
+                raise EvidenceError(WRITE_FAILED, str(error)) from error
+            written += len(data)
+        if written != total or written > max_bytes:
+            raise EvidenceError(WRITE_FAILED,
+                                'evidence staging size mismatch')
+        try:
+            os.fsync(tmp_fd)
+        except OSError as error:
+            raise EvidenceError(WRITE_FAILED, str(error)) from error
+        try:
+            os.close(tmp_fd)
+        except OSError as error:
+            raise EvidenceError(WRITE_FAILED, str(error)) from error
+        tmp_fd = None
+        try:
+            os.replace(tmp_path, destination)
+        except OSError as error:
+            raise EvidenceError(WRITE_FAILED, str(error)) from error
+        tmp_path = None
+    finally:
+        if tmp_fd is not None:
+            try:
+                os.close(tmp_fd)
+            except OSError:
+                pass
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except FileNotFoundError:
+                pass
+            except OSError:
+                pass
+
+    return {
+        'status': EVIDENCE_WRITTEN,
+        'incidents': incidents,
+        'unknown': unknown,
+        'spans': tuple(spans),
+        'size': total,
+    }

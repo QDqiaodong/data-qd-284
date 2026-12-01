@@ -2,6 +2,7 @@
 import fcntl
 import hashlib
 import io
+import itertools
 import json
 import os
 import re
@@ -75,6 +76,13 @@ __all__ = (
     'ReplicaError',
     'BLOCK_UNAVAILABLE',
     'LOCAL_IO',
+    'TraceError',
+    'TRACE_CLOCK_INCONSISTENT',
+    'TRACE_MATCHED',
+    'TRACE_NO_BACKEND',
+    'TRACE_UNKNOWN',
+    'calibrate_clocks',
+    'correlate_timeouts',
 )
 
 
@@ -1906,3 +1914,414 @@ class ArchiveReplica:
             _fsync_dir(self._workspace)
         except OSError:
             pass
+
+
+# ---------------------------------------------------------------------------
+# Skewed-clock gateway timeout correlation
+# ---------------------------------------------------------------------------
+
+TRACE_CLOCK_INCONSISTENT = 'clock_inconsistent'
+# READ_FAILED = 'read_failed' is already defined above.
+
+TRACE_MATCHED = 'matched'
+TRACE_NO_BACKEND = 'no_backend'
+TRACE_UNKNOWN = 'unknown'
+
+_TRACE_NAME_RE = re.compile(r'[A-Za-z0-9_-]{1,32}\Z')
+_TRACE_MAX_SOURCES = 3
+_TRACE_MAX_PROBES = 64
+_TRACE_MAX_TIMEOUTS = 4096
+_TRACE_MAX_POSITIONS = 65536
+_TRACE_MAX_GAPS = 128
+_TRACE_MAX_LOOKBACK = 60000
+_TRACE_MAX_TIME = 2 ** 53 - 1
+_TRACE_MAX_DELTA = 2 ** 53 - 1
+
+
+class TraceError(Exception):
+    """Rejection raised by clock calibration and timeout correlation.
+
+    ``reason`` is :data:`TRACE_CLOCK_INCONSISTENT` when no single clock
+    offset satisfies every probe of a source, or :data:`READ_FAILED` when a
+    backend position cannot be read or serves an illegal entry. ``source``
+    names the offending backend source (or ``None`` when not applicable).
+    """
+
+    def __init__(self, reason, source=None, message=None):
+        super().__init__(message or reason)
+        self.reason = reason
+        self.source = source
+
+
+def _require_int(value, label):
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError('%s must be an int' % label)
+    return value
+
+
+def _require_trace_name(value, label):
+    if not isinstance(value, str) or not _TRACE_NAME_RE.match(value):
+        raise ValueError('%s must be 1-32 ASCII letters, digits, '
+                         'underscores or hyphens' % label)
+    return value
+
+
+def _require_time(value, label):
+    _require_int(value, label)
+    if not 0 <= value <= _TRACE_MAX_TIME:
+        raise ValueError('%s must be between 0 and 2**53-1' % label)
+    return value
+
+
+def calibrate_clocks(probes):
+    """Compute the feasible integer clock-offset interval of each source.
+
+    *probes* maps a source name to a sequence of
+    ``(sent, received_local, replied_local, arrived)`` probes. A source's
+    fixed offset ``delta`` converts local time to gateway time and must
+    satisfy ``sent <= received_local + delta`` and
+    ``replied_local + delta <= arrived`` for every probe. The returned
+    mapping gives the inclusive ``(lo, hi)`` integer interval per source.
+    A source with no feasible offset raises :class:`TraceError`
+    (``clock_inconsistent``); no partial results are returned.
+    """
+    if not isinstance(probes, dict):
+        raise ValueError('probes must be a dict keyed by source name')
+    if not 1 <= len(probes) <= _TRACE_MAX_SOURCES:
+        raise ValueError('between 1 and 3 sources are supported')
+    names = sorted(probes)
+    bounds = {}
+    for name in names:
+        _require_trace_name(name, 'source name')
+        sequence = probes[name]
+        if not isinstance(sequence, (tuple, list)):
+            raise ValueError('probes for %r must be a tuple or list' % name)
+        if not 1 <= len(sequence) <= _TRACE_MAX_PROBES:
+            raise ValueError('source %r needs 1-64 probes' % name)
+        lower = -_TRACE_MAX_DELTA
+        upper = _TRACE_MAX_DELTA
+        for probe in sequence:
+            if not isinstance(probe, (tuple, list)) or len(probe) != 4:
+                raise ValueError('each probe must be a 4-field tuple')
+            sent, received_local, replied_local, arrived = probe
+            _require_time(sent, 'probe sent time')
+            _require_time(received_local, 'probe received_local time')
+            _require_time(replied_local, 'probe replied_local time')
+            _require_time(arrived, 'probe arrived time')
+            if sent > arrived or received_local > replied_local:
+                raise ValueError('probe ordering is illegal')
+            probe_lo = sent - received_local
+            probe_hi = arrived - replied_local
+            if probe_lo > probe_hi:
+                # No offset can satisfy this single probe: the probe itself
+                # is malformed rather than conflicting with its peers.
+                raise ValueError('probe admits no feasible clock offset')
+            if probe_lo > lower:
+                lower = probe_lo
+            if probe_hi < upper:
+                upper = probe_hi
+        if lower > upper:
+            raise TraceError(TRACE_CLOCK_INCONSISTENT, names[0])
+        bounds[name] = (lower, upper)
+    return bounds
+
+
+class _TraceSource:
+    __slots__ = ('name', 'count', 'get', 'gaps', 'lo', 'hi')
+
+    def __init__(self, name, count, get, gaps, bounds):
+        self.name = name
+        self.count = count
+        self.get = get
+        self.gaps = gaps
+        self.lo, self.hi = bounds
+
+
+class _TraceReader:
+    """Position-indexed reader with a per-timeout cache and failure mapping."""
+
+    def __init__(self, source):
+        self._source = source
+        self._cache = {}
+
+    def read(self, index):
+        entry = self._cache.get(index)
+        if entry is not None:
+            return entry
+        try:
+            entry = self._source.get(index)
+        except OSError as error:
+            raise TraceError(READ_FAILED, self._source.name, str(error)) \
+                from error
+        if (not isinstance(entry, (tuple, list)) or len(entry) != 3
+                or not isinstance(entry[0], str)
+                or not _TRACE_NAME_RE.match(entry[0])):
+            raise TraceError(READ_FAILED, self._source.name,
+                             'illegal backend entry shape')
+        request_id, local_ms, row_id = entry
+        if (isinstance(local_ms, bool) or not isinstance(local_ms, int)
+                or not 0 <= local_ms <= _TRACE_MAX_TIME):
+            raise TraceError(READ_FAILED, self._source.name,
+                             'illegal backend entry time')
+        if not isinstance(row_id, str) or not _TRACE_NAME_RE.match(row_id):
+            raise TraceError(READ_FAILED, self._source.name,
+                             'illegal backend row id')
+        entry = (request_id, local_ms, row_id)
+        self._cache[index] = entry
+        return entry
+
+
+def _first_key_above(reader, count, request_id, local_ms, row_id):
+    """First position whose composite key is strictly above the given key."""
+    target = (request_id, local_ms, row_id)
+    lo, hi = 0, count
+    while lo < hi:
+        mid = (lo + hi) // 2
+        rid, stamp, row = reader.read(mid)
+        if (rid, stamp, row) > target:
+            hi = mid
+        else:
+            lo = mid + 1
+    return lo
+
+
+# Row ids use [A-Za-z0-9_-]; 'z' (0x7A) is outside that alphabet, so an
+# equal-length sentinel sorts strictly above every legal row id.
+_ROW_MAX = 'z' * 32
+
+
+def _select_entries(reader, source, request_id, window_lo, window_hi):
+    """Build (local_ms, row_id, seg_lo, seg_hi) segments for one timeout.
+
+    Each segment covers the inclusive delta interval in which that entry is
+    the latest window entry for its request; segments are returned in
+    ascending local-time order (which is also ascending delta order). Only
+    two binary searches plus one linear walk over the candidate slice are
+    needed, so positions outside the slice are never read.
+    """
+    count = source.count
+    # An entry can land in the window only when
+    # window_lo <= stamp + delta <= window_hi, i.e.
+    # window_lo - hi <= stamp <= window_hi - lo. Composite-key searches with
+    # row sentinels turn each stamp bound into a single position bound.
+    left = _first_key_above(reader, count, request_id,
+                            window_lo - source.hi - 1, _ROW_MAX)
+    # First key strictly above (request_id, window_hi - lo, +inf): this
+    # keeps every row whose stamp equals the inclusive upper bound.
+    right = _first_key_above(reader, count, request_id,
+                             window_hi - source.lo, _ROW_MAX)
+    # Walk the distinct stamps of this request inside the candidate slice,
+    # keeping the lexicographically smallest row id at each stamp.
+    distinct = []
+    index = left
+    while index < right:
+        rid, stamp, row = reader.read(index)
+        if rid != request_id:
+            break
+        distinct.append((stamp, row))
+        index += 1
+        while index < right:
+            next_rid, next_stamp, _ = reader.read(index)
+            if next_rid != rid or next_stamp != stamp:
+                break
+            index += 1
+    segments = []
+    for position, (stamp, row) in enumerate(distinct):
+        seg_lo = max(source.lo, window_lo - stamp)
+        seg_hi = min(source.hi, window_hi - stamp)
+        if position + 1 < len(distinct):
+            # The next, strictly later stamp wins as soon as it enters the
+            # window (under one shared delta its projection is always ahead);
+            # that entry's window-entry delta ends this segment.
+            next_stamp = distinct[position + 1][0]
+            seg_hi = min(seg_hi, window_lo - next_stamp - 1)
+        if seg_lo <= seg_hi:
+            segments.append((stamp, row, seg_lo, seg_hi))
+    return segments
+
+
+def _candidate_at_delta(segments, delta):
+    """Return the (local_ms, row_id) candidate selected at one delta."""
+    for stamp, row, seg_lo, seg_hi in segments:
+        if seg_lo <= delta <= seg_hi:
+            return (stamp, row)
+    return None
+
+
+def _gap_meets_window(source, delta, window_lo, window_hi):
+    """Whether a source's shifted gaps intersect the closed lookup window."""
+    for local_lo, local_hi in source.gaps:
+        gap_lo = local_lo + delta
+        gap_hi = local_hi + delta
+        if gap_hi >= window_lo and gap_lo <= window_hi:
+            return True
+    return False
+
+
+def _gap_meets_candidate_interval(source, delta, candidate_time, window_hi):
+    """Whether shifted gaps intersect the closed [candidate time, timeout]."""
+    for local_lo, local_hi in source.gaps:
+        gap_lo = local_lo + delta
+        gap_hi = local_hi + delta
+        if gap_hi >= candidate_time and gap_lo <= window_hi:
+            return True
+    return False
+
+
+def _decide(source_specs, readers, request_id, window_lo, window_hi):
+    selections = []
+    for source, reader in zip(source_specs, readers):
+        selections.append(_select_entries(
+            reader, source, request_id, window_lo, window_hi))
+
+    # Enumerate every feasible integer delta combination. Calibration
+    # intervals are small (the probes that produced them bound the offset
+    # range), and the segment lookup makes each combination's candidate,
+    # winner and gap checks cheap, so exact enumeration beats any
+    # interval-existence reasoning that could mix independent variables.
+    delta_axes = [range(source.lo, source.hi + 1)
+                  for source in source_specs]
+    backends = set()
+    saw_empty = False
+    saw_blocked = False
+    for deltas in itertools.product(*delta_axes):
+        candidates = [
+            _candidate_at_delta(segments, delta)
+            for segments, delta in zip(selections, deltas)
+        ]
+        present = [index for index, candidate in enumerate(candidates)
+                   if candidate is not None]
+        if not present:
+            if any(_gap_meets_window(source, deltas[index],
+                                     window_lo, window_hi)
+                   for index, source in enumerate(source_specs)):
+                saw_blocked = True
+            else:
+                saw_empty = True
+            continue
+
+        # Latest gateway time wins; exact ties use (source name, row_id).
+        ranked = []
+        for index in present:
+            stamp, row = candidates[index]
+            ranked.append((stamp + deltas[index],
+                           source_specs[index].name, row, index))
+        _, winner_name, winner_row, winner_index = sorted(
+            ranked, key=lambda item: (-item[0], item[1], item[2]))[0]
+        candidate_time = candidates[winner_index][0] + deltas[winner_index]
+        # With a candidate present, every source's gaps are tested against
+        # the winner interval, including sources without their own candidate.
+        if any(_gap_meets_candidate_interval(
+                source, deltas[index], candidate_time, window_hi)
+                for index, source in enumerate(source_specs)):
+            saw_blocked = True
+        else:
+            backends.add((winner_name, winner_row))
+
+    if not saw_blocked and not saw_empty and len(backends) == 1:
+        return TRACE_MATCHED, next(iter(backends))
+    if not saw_blocked and not backends and saw_empty:
+        return TRACE_NO_BACKEND, None
+    return TRACE_UNKNOWN, None
+
+
+
+def _validate_gaps(gaps, source_name):
+    if not isinstance(gaps, (tuple, list)):
+        raise ValueError('gaps for %r must be a tuple or list' % source_name)
+    if len(gaps) > _TRACE_MAX_GAPS:
+        raise ValueError('source %r supports at most 128 gaps' % source_name)
+    normalized = []
+    previous_end = None
+    for gap in gaps:
+        if not isinstance(gap, (tuple, list)) or len(gap) != 2:
+            raise ValueError('each gap must be a (start, end) pair')
+        local_lo, local_hi = gap
+        _require_time(local_lo, 'gap start')
+        _require_time(local_hi, 'gap end')
+        if local_lo > local_hi:
+            raise ValueError('gap start must not exceed gap end')
+        if previous_end is not None and local_lo <= previous_end:
+            raise ValueError('gaps must be sorted and non-overlapping')
+        normalized.append((local_lo, local_hi))
+        previous_end = local_hi
+    return normalized
+
+
+def correlate_timeouts(timeouts, sources, clock_bounds, *, lookback=20):
+    """Locate the backend that handled each gateway timeout.
+
+    Returns one ``(ticket, status, backend)`` tuple per timeout, in input
+    order. ``status`` is :data:`TRACE_MATCHED` with the
+    ``(source name, row_id)`` backend when every feasible clock-offset
+    combination points at the same position, :data:`TRACE_NO_BACKEND` when
+    every combination shows no candidate and no interfering gap, or
+    :data:`TRACE_UNKNOWN` otherwise. Unreadable or illegal backend entries
+    raise :class:`TraceError` (``read_failed``) naming the source; the call
+    is side-effect free and may be retried after repair.
+    """
+    if not isinstance(timeouts, (tuple, list)):
+        raise ValueError('timeouts must be a tuple or list')
+    if not 1 <= len(timeouts) <= _TRACE_MAX_TIMEOUTS:
+        raise ValueError('between 1 and 4096 timeouts per batch')
+    _require_int(lookback, 'lookback')
+    if not 0 <= lookback <= _TRACE_MAX_LOOKBACK:
+        raise ValueError('lookback must be between 0 and 60000')
+    if not isinstance(sources, dict):
+        raise ValueError('sources must be a dict keyed by source name')
+    if not 1 <= len(sources) <= _TRACE_MAX_SOURCES:
+        raise ValueError('between 1 and 3 sources are supported')
+    if not isinstance(clock_bounds, dict):
+        raise ValueError('clock_bounds must be a dict keyed by source name')
+    if set(sources) != set(clock_bounds):
+        raise ValueError('sources and clock_bounds must name the same keys')
+
+    normalized_timeouts = []
+    seen_tickets = set()
+    for timeout in timeouts:
+        if not isinstance(timeout, (tuple, list)) or len(timeout) != 3:
+            raise ValueError('each timeout must be a 3-field tuple')
+        ticket, request_id, gateway_ms = timeout
+        _require_trace_name(ticket, 'ticket')
+        if ticket in seen_tickets:
+            raise ValueError('tickets must be unique within a batch')
+        seen_tickets.add(ticket)
+        _require_trace_name(request_id, 'request_id')
+        _require_time(gateway_ms, 'gateway_ms')
+        normalized_timeouts.append((ticket, request_id, gateway_ms))
+    source_specs = []
+    for name in sorted(sources):
+        _require_trace_name(name, 'source name')
+        spec = sources[name]
+        if not isinstance(spec, (tuple, list)) or len(spec) != 3:
+            raise ValueError('source %r must provide (count, get, gaps)'
+                             % name)
+        count, get, gaps = spec
+        _require_int(count, 'backend position count')
+        if not 0 <= count <= _TRACE_MAX_POSITIONS:
+            raise ValueError('source %r supports 0-65536 positions' % name)
+        if not callable(get):
+            raise ValueError('get for source %r must be callable' % name)
+        normalized_gaps = _validate_gaps(gaps, name)
+        bounds = clock_bounds[name]
+        if not isinstance(bounds, (tuple, list)) or len(bounds) != 2:
+            raise ValueError('clock bound for %r must be a (lo, hi) pair'
+                             % name)
+        lo, hi = bounds
+        if isinstance(lo, bool) or isinstance(hi, bool) \
+                or not isinstance(lo, int) or not isinstance(hi, int):
+            raise ValueError('clock bounds for %r must be ints' % name)
+        if not -_TRACE_MAX_DELTA <= lo <= hi <= _TRACE_MAX_DELTA:
+            raise ValueError('clock bounds for %r are illegal' % name)
+        source_specs.append(_TraceSource(name, count, get,
+                                         normalized_gaps, (lo, hi)))
+
+    results = []
+    for ticket, request_id, gateway_ms in normalized_timeouts:
+        window_hi = gateway_ms
+        window_lo = max(0, gateway_ms - lookback)
+        readers = [_TraceReader(source) for source in source_specs]
+        status, backend = _decide(source_specs, readers, request_id,
+                                  window_lo, window_hi)
+        results.append((ticket, status, backend))
+    return tuple(results)

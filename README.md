@@ -149,6 +149,62 @@ with ArchiveReplica(
 
 Workspace usage stays within `block_size` times the union of every block ever repaired and the current batch's damaged blocks, plus 64 KiB of headroom — there is never a second whole-archive copy on the repair disk. `before_commit`, when given, runs once after all backup blocks are verified and staged but before the batch is visible; an exception propagates as-is and restores the pre-batch coverage, and the instance remains usable. Reentrant calls into the replica from the hook are rejected.
 
+## Skewed-clock timeout correlation: `calibrate_clocks` and `correlate_timeouts`
+
+Backend machines keep their own clocks. Each source has one fixed integer offset `delta` (local time plus `delta` is gateway time); a round-trip probe `(sent, received_local, replied_local, arrived)` constrains it to `sent - received_local <= delta <= arrived - replied_local`. `calibrate_clocks` intersects every probe of a source and returns its inclusive `(lo, hi)` offset interval. When no single offset satisfies a source's probes it raises `TraceError(reason='clock_inconsistent')` with the first inconsistent source name on `.source`; no partial calibration is returned.
+
+`correlate_timeouts` takes a batch of `(ticket, request_id, gateway_ms)` timeouts, the calibrated bounds, and one `(count, get, gaps)` triple per backend. `get(index)` reads the `(request_id, local_ms, row_id)` record at a zero-based position from an immutable index ordered by `(request_id, local_ms, row_id)`; `gaps` lists local-time intervals the transport cannot vouch for. The lookup window is the closed gateway interval `[max(0, gateway_ms - lookback), gateway_ms]`. Every feasible integer offset combination is evaluated with the source's single shared offset, and the conclusions aggregate into three statuses:
+
+- **`matched`**: every feasible combination confirms the same `(source name, row_id)` backend, returned as the third tuple element.
+- **`no_backend`**: every combination has no candidate entry and no gap intersects the window — the request was provably not processed by any observed backend.
+- **`unknown`**: anything else — different offset combinations pick different candidates, some combinations have no candidate, or a gap could hide a processing record. The backend is `None`.
+
+A gap is only allowed to block a decision when its shifted interval actually intersects the window (no-candidate case) or the closed interval from the winning candidate's gateway time to the timeout (candidate case). An earlier same-source gap whose projected gateway range merely overlaps the candidate's range never blocks it, because one shared offset translates both and their order cannot swap.
+
+```python
+from tail import (
+    TRACE_MATCHED, TRACE_NO_BACKEND, TRACE_UNKNOWN,
+    TraceError, calibrate_clocks, correlate_timeouts,
+)
+
+# 1. Calibrate each backend clock from round-trip probes.
+probes = {'alpha': [(100, 90, 95, 110), (100, 92, 94, 108)]}
+try:
+    bounds = calibrate_clocks(probes)          # {'alpha': (10, 14)}
+except TraceError as error:
+    assert error.reason == 'clock_inconsistent'
+    raise
+
+# 2. Backend index: ordered records, a position reader and known gaps.
+records = [('req-7', 15, 'row-2')]
+def get(index):
+    return records[index]
+sources = {'alpha': (len(records), get, ((200, 210),))}
+
+# 3. Correlate a batch; tickets are unique within the batch.
+results = correlate_timeouts(
+    [('ticket-1', 'req-7', 30)], sources, bounds, lookback=20)
+ticket, status, backend = results[0]
+if status == TRACE_MATCHED:
+    source_name, row_id = backend               # confirmed handler
+elif status == TRACE_NO_BACKEND:
+    pass                                        # provably not processed
+else:  # TRACE_UNKNOWN
+    pass                                        # observations insufficient
+
+# 4. A backend that cannot be read, or serves an illegal entry, fails the
+#    whole batch atomically with read_failed and the offending source; fix
+#    the index and call again with the same arguments.
+try:
+    correlate_timeouts(timeouts, sources, bounds)
+except TraceError as error:
+    if error.reason == 'read_failed':
+        repaired_sources = repair(error.source)
+        correlate_timeouts(timeouts, repaired_sources, bounds)
+```
+
+The function never reads backend bodies, never mutates the caller's probes or indexes, and only touches index positions that could fall in a lookup window, so large indexes stay cheap: the measured three-source run (65,536 positions each, 1,024 timeouts) issues under 55,000 `get` calls against a 210,000 budget and adds under 0.5 MiB of peak RSS. `demo_trace.py` prints the calibration intervals, the matched-to-unknown flip caused by widening only one source's calibration, and the scale-run read/RSS numbers in Chinese.
+
 ## Running the examples
 
 The synthetic demos use temporary files and real file generations. Python 3.9+ on POSIX with the standard library, no packages to install.
@@ -160,6 +216,7 @@ python3 -B demo_rotation.py    # RotationCollector lanes, seal refusal and relea
 python3 -I demo_evidence.py    # damaged-vs-lossless walkthrough, in Chinese
 python3 -I measure_evidence.py # 48 MiB export: read budget and peak RSS
 python3 -I demo_replica.py     # archive replica: verified reads, repair and crash recovery, in Chinese
+python3 -I demo_trace.py       # clock calibration, timeout correlation and scale budgets, in Chinese
 ```
 
-The acceptance tests in `test_rotation.py` cover rename/unlink handoff, hard-link duplicate detection, atomic failed scans, cross-lane retention and a measured ~48 MiB backlog (peak RSS delta, descriptor count and temporary-data volume are printed). The tests in `test_evidence.py` cover damaged-vs-lossless coverage, resynchronisation across gaps, all four incident dispositions, quota and retry semantics, temporary-file cleanup and the read/RSS budgets on a ~48 MiB snapshot. The tests in `test_replica.py` cover whole-block verification past the requested slice, every backup failure mode, atomic multi-block repair, `before_commit` rollback, and hard-exit recovery across real subprocesses (`replica_worker.py`) on a ~24 MiB archive, including the workspace byte budget.
+The acceptance tests in `test_rotation.py` cover rename/unlink handoff, hard-link duplicate detection, atomic failed scans, cross-lane retention and a measured ~48 MiB backlog (peak RSS delta, descriptor count and temporary-data volume are printed). The tests in `test_evidence.py` cover damaged-vs-lossless coverage, resynchronisation across gaps, all four incident dispositions, quota and retry semantics, temporary-file cleanup and the read/RSS budgets on a ~48 MiB snapshot. The tests in `test_replica.py` cover whole-block verification past the requested slice, every backup failure mode, atomic multi-block repair, `before_commit` rollback, and hard-exit recovery across real subprocesses (`replica_worker.py`) on a ~24 MiB archive, including the workspace byte budget. The tests in `test_trace.py` cover probe intersection and contradiction reporting, an independent brute-force oracle over every feasible offset combination (including same-time tie-breaking, closed window/gap endpoints, the stable same-source-gap match and the calibration-driven flip), `read_failed` atomicity and retry, plus the three-source 65,536-position scale run with its 210,000-read and 12 MiB RSS budgets.

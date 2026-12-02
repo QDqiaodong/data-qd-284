@@ -87,6 +87,12 @@ __all__ = (
     'RelayError',
     'CONFLICT',
     'RECEIVER_IO',
+    'build_seek_archive',
+    'read_seek_events',
+    'SeekArchiveError',
+    'SEEK_OK',
+    'SEEK_OVER_BUDGET',
+    'SEEK_UNAVAILABLE',
 )
 
 
@@ -2930,4 +2936,451 @@ def correlate_timeouts(timeouts, sources, clock_bounds, *, lookback=20):
         status, backend = _decide(source_specs, readers, request_id,
                                   window_lo, window_hi)
         results.append((ticket, status, backend))
+    return tuple(results)
+
+
+# ---------------------------------------------------------------------------
+# Seekable deduplicated archive: a range-readable body plus a JSON manifest
+# ---------------------------------------------------------------------------
+
+# Per-event batch read statuses returned by read_seek_events.
+SEEK_OK = 'ok'
+SEEK_OVER_BUDGET = 'over_budget'
+SEEK_UNAVAILABLE = 'unavailable'
+
+_SEEK_FORMAT = 'seek-archive/1'
+_SEEK_MAX_SIZE = 64 * 1024 * 1024
+_SEEK_MAX_READ = 65536
+_SEEK_MAX_LINE = 4096
+_SEEK_MAX_EVENT = 16384
+_SEEK_MAX_HEADERS = 8192
+_SEEK_MAX_BLOCK = 32 * 1024
+_SEEK_MAX_BLOCKS = 16384
+_SEEK_MAX_ORDINALS = 64
+_SEEK_MAX_QUOTA = 4 * 1024 * 1024
+
+
+class SeekArchiveError(Exception):
+    """Named rejection raised by :func:`build_seek_archive`.
+
+    ``reason`` is :data:`INVALID_LOG` when the sealed log violates the
+    inherited UTF-8/line/event/header contract or a size limit,
+    :data:`READ_FAILED` when the source ``read_at`` raises :class:`OSError`
+    or breaks its exact-length ``bytes`` contract, and
+    :data:`WRITE_FAILED` when staging, fsync or the atomic destination
+    replace fails. A failed build leaves any pre-existing destination
+    untouched and removes every staging byte.
+    """
+
+    def __init__(self, reason, message=None):
+        super().__init__(message or reason)
+        self.reason = reason
+
+
+class _SeekSourceReader:
+    """Strict streaming physical-line reader over the build source callback.
+
+    Every source byte is requested at most once in chunks of at most 64 KiB;
+    the sum of requested counts is exactly the declared ``size``. A callback
+    that raises :class:`OSError` or returns anything other than exactly the
+    requested number of bytes is a :data:`READ_FAILED` build error.
+    """
+
+    def __init__(self, read_at, size):
+        self._read_at = read_at
+        self.size = size
+        self._cursor = 0          # next source offset to fetch
+        self._buf = b''           # fetched but not yet parsed bytes
+        self._pos = 0             # parse position inside _buf
+        self.bytes_requested = 0
+
+    def tell(self):
+        """Source offset of the next byte the parser will consume."""
+        return self._cursor - (len(self._buf) - self._pos)
+
+    def _fetch(self, offset, count):
+        try:
+            chunk = self._read_at(offset, count)
+        except OSError as error:
+            raise SeekArchiveError(READ_FAILED,
+                                   'source read_at failed: %s' % error) \
+                from error
+        if not isinstance(chunk, bytes) or len(chunk) != count:
+            raise SeekArchiveError(
+                READ_FAILED,
+                'source read_at must return exactly %d bytes' % count)
+        self.bytes_requested += count
+        return chunk
+
+    def _fill(self):
+        """Compact the consumed prefix and fetch one more chunk.
+
+        Returns ``True`` when at least one parsed byte is available.
+        """
+        if self._pos:
+            self._buf = self._buf[self._pos:]
+            self._pos = 0
+        if self._buf:
+            return True
+        if self._cursor >= self.size:
+            return False
+        count = min(_SEEK_MAX_READ, self.size - self._cursor)
+        chunk = self._fetch(self._cursor, count)
+        self._cursor += count
+        self._buf = chunk
+        return True
+
+    def readline(self):
+        """Return the next physical line, keeping its trailing ``\\n``.
+
+        Returns ``b''`` at a clean EOF. A final fragment without a newline is
+        returned as-is (the builder rejects it as a half physical line).
+        """
+        pieces = []
+        while True:
+            newline = self._buf.find(b'\n', self._pos)
+            if newline >= 0:
+                end = newline + 1
+                pieces.append(self._buf[self._pos:end])
+                self._pos = end
+                return b''.join(pieces)
+            tail = self._buf[self._pos:]
+            if tail:
+                pieces.append(tail)
+            self._pos = len(self._buf)
+            if not self._fill():
+                return b''.join(pieces)
+
+
+def build_seek_archive(read_at, destination, *, size):
+    """Build a range-readable deduplicated archive from a sealed log.
+
+    The immutable source is parsed with the same contract as the intake and
+    forensics lanes: UTF-8 level headers (``INFO``/``WARN``/``ERROR`` plus a
+    tab), whitespace-indented continuation lines, 4,096-byte physical
+    lines, 16,384-byte events and at most 8,192 headers; at least one event
+    is required and a trailing half line is invalid.
+
+    Each event's raw bytes are split at its header-line boundary into at most
+    two pieces -- the exact header physical line and the concatenation of
+    its continuation lines. Identical pieces are stored once as content
+    blocks (keyed by their SHA-256), so repeated stacks and byte-identical
+    events share block numbers while every event keeps its own source
+    ``start``/``end`` range and ordinal. Blocks are appended to the staging
+    body in first-reference order, so block numbers are exactly body order.
+
+    The destination is replaced atomically only after the whole body is
+    written and synced; on any failure the previous destination survives and
+    the staging file is removed. Returns a JSON-serializable manifest.
+    """
+    if not callable(read_at):
+        raise ValueError('read_at must be callable')
+    try:
+        destination = os.fspath(destination)
+    except TypeError as error:
+        raise ValueError('destination must be a path-like object') from error
+    if not isinstance(destination, str):
+        raise ValueError('destination must be a str or path-like object')
+    if isinstance(size, bool) or not isinstance(size, int):
+        raise ValueError('size must be an int')
+    if not 1 <= size <= _SEEK_MAX_SIZE:
+        raise ValueError('size must be between 1 byte and 64 MiB')
+    destination_dir = os.path.dirname(destination) or '.'
+
+    try:
+        tmp_fd, tmp_path = tempfile.mkstemp(prefix='.seek-archive-',
+                                            suffix='.tmp',
+                                            dir=destination_dir)
+    except OSError as error:
+        raise SeekArchiveError(WRITE_FAILED,
+                               'cannot create archive staging file: %s'
+                               % error) from error
+
+    tmp_open = True
+    tmp_path_live = True
+    try:
+        reader = _SeekSourceReader(read_at, size)
+        block_digests = {}          # sha256 hex -> zero-based block number
+        blocks = []                 # manifest block entries, block order
+        events = []                 # manifest event entries, ordinal order
+        body_offset = 0
+
+        def intern_block(piece):
+            """Store *piece* once; return its block number.
+
+            A new unique piece is appended whole to the staging body.
+            """
+            nonlocal body_offset
+            digest = hashlib.sha256(piece).hexdigest()
+            block_id = block_digests.get(digest)
+            if block_id is not None:
+                return block_id
+            if not 1 <= len(piece) <= _SEEK_MAX_BLOCK:
+                raise SeekArchiveError(
+                    INVALID_LOG,
+                    'archive block piece is %d bytes, outside 1..32 KiB'
+                    % len(piece))
+            if len(blocks) >= _SEEK_MAX_BLOCKS:
+                raise SeekArchiveError(
+                    INVALID_LOG, 'archive block limit of %d reached'
+                    % _SEEK_MAX_BLOCKS)
+            block_id = len(blocks)
+            try:
+                view = memoryview(piece)
+                while view:
+                    written = os.write(tmp_fd, view)
+                    if written <= 0:
+                        raise OSError('short write to archive body')
+                    view = view[written:]
+            except OSError as error:
+                raise SeekArchiveError(
+                    WRITE_FAILED, 'archive body write failed: %s'
+                    % error) from error
+            blocks.append({
+                'offset': body_offset,
+                'size': len(piece),
+                'sha256': digest,
+            })
+            block_digests[digest] = block_id
+            body_offset += len(piece)
+            return block_id
+
+        # Current event being assembled.
+        pending_start = None
+        pending_header = None
+        pending_cont = None          # bytearray of continuation raw lines
+        pending_bytes = 0
+        header_count = 0
+
+        def finish_event(end):
+            if pending_header is None:
+                return
+            header_block = intern_block(pending_header)
+            needed = [header_block]
+            if pending_cont:
+                cont_block = intern_block(pending_cont)
+                needed.append(cont_block)
+            events.append({
+                'start': pending_start,
+                'end': end,
+                'blocks': needed,
+            })
+
+        while True:
+            line_start = reader.tell()
+            raw = reader.readline()
+            if not raw:
+                break
+            if not raw.endswith(b'\n'):
+                raise SeekArchiveError(
+                    INVALID_LOG, 'trailing half physical line in sealed log')
+            if len(raw) > _SEEK_MAX_LINE:
+                raise SeekArchiveError(
+                    INVALID_LOG, 'physical line exceeds 4096 bytes')
+            try:
+                text = raw[:-1].decode('utf-8')
+            except UnicodeError as error:
+                raise SeekArchiveError(
+                    INVALID_LOG, 'physical line is not valid UTF-8') \
+                    from error
+            level, sep, _content = text.partition('\t')
+            is_header = bool(sep) and level in _LEVELS
+            if is_header:
+                # A new header ends the previous event at this line's start.
+                if pending_header is not None:
+                    finish_event(line_start)
+                header_count += 1
+                if header_count > _SEEK_MAX_HEADERS:
+                    raise SeekArchiveError(
+                        INVALID_LOG, 'event header limit of %d reached'
+                        % _SEEK_MAX_HEADERS)
+                pending_start = line_start
+                pending_header = raw
+                pending_cont = bytearray()
+                pending_bytes = len(raw)
+            elif text.startswith((' ', '\t')) and pending_header is not None:
+                if pending_bytes + len(raw) > _SEEK_MAX_EVENT:
+                    raise SeekArchiveError(
+                        INVALID_LOG, 'event exceeds 16384 bytes')
+                pending_cont.extend(raw)
+                pending_bytes += len(raw)
+            else:
+                raise SeekArchiveError(
+                    INVALID_LOG,
+                    'line is neither a level header nor an indented '
+                    'continuation')
+
+        if pending_header is None:
+            raise SeekArchiveError(INVALID_LOG,
+                                   'sealed log contains no complete event')
+        # Lossless EOF sits on a complete-line boundary; the tail event ends
+        # exactly at the declared source size.
+        finish_event(size)
+
+        if reader.bytes_requested > size:
+            # Defensive: the reader is built to request exactly size bytes.
+            raise SeekArchiveError(READ_FAILED,
+                                   'source read volume exceeded size')
+
+        manifest = {
+            'format': _SEEK_FORMAT,
+            'size': size,
+            'body_size': body_offset,
+            'events': events,
+            'blocks': blocks,
+        }
+
+        try:
+            os.fsync(tmp_fd)
+            os.close(tmp_fd)
+        except OSError as error:
+            raise SeekArchiveError(
+                WRITE_FAILED, 'archive body sync failed: %s' % error) \
+                from error
+        tmp_open = False
+        try:
+            os.replace(tmp_path, destination)
+        except OSError as error:
+            raise SeekArchiveError(
+                WRITE_FAILED, 'cannot replace destination: %s' % error) \
+                from error
+        tmp_path_live = False
+        # Directory fsync is durability best effort; the file itself was
+        # fsynced and the rename is atomic.
+        try:
+            _fsync_dir(destination_dir)
+        except OSError:
+            pass
+        return manifest
+    finally:
+        if tmp_open:
+            try:
+                os.close(tmp_fd)
+            except OSError:
+                pass
+        if tmp_path_live:
+            try:
+                os.unlink(tmp_path)
+            except FileNotFoundError:
+                pass
+            except OSError:
+                pass
+
+
+def _validate_seek_manifest(manifest):
+    if not isinstance(manifest, dict):
+        raise ValueError('manifest must be a JSON-roundtripped mapping')
+    events = manifest.get('events')
+    blocks = manifest.get('blocks')
+    if not isinstance(events, list) or not isinstance(blocks, list):
+        raise ValueError('manifest must contain events and blocks lists')
+    return events, blocks
+
+
+def read_seek_events(manifest, read_at, ordinals, *, max_bytes):
+    """Read requested events from a range-readable seek archive.
+
+    *manifest* is the JSON-roundtripped result of :func:`build_seek_archive`
+    (trusted). *ordinals* are 1-64 distinct valid event zero-based numbers in
+    request-priority order; *max_bytes* is the whole-block egress quota in
+    ``0..4 MiB``. Every argument is validated before any remote request.
+
+    Admission is decided entirely upfront in request order against whole
+    block sizes: an event is admitted when the not-yet-reserved blocks it
+    needs fit within the remaining quota; an event that does not fit is
+    ``over_budget`` and reserves nothing, so later events keep their chance.
+    Each reserved block is fetched exactly once at its manifest
+    ``(offset, size)`` and only used after exact-type, exact-length and
+    SHA-256 verification. A failed block makes every admitted event relying
+    on it ``unavailable``; independent admitted events are still delivered.
+    The returned tuple follows *ordinals* order with
+    ``(ordinal, status, data_or_None)`` triples.
+    """
+    if not callable(read_at):
+        raise ValueError('read_at must be callable')
+    events, blocks = _validate_seek_manifest(manifest)
+    if isinstance(ordinals, (str, bytes, bytearray)) or not hasattr(
+            ordinals, '__iter__'):
+        raise ValueError('ordinals must be an ordered sequence of numbers')
+    try:
+        ordinal_values = list(ordinals)
+    except TypeError as error:
+        raise ValueError('ordinals must be an ordered sequence of numbers'
+                         ) from error
+    if not 1 <= len(ordinal_values) <= _SEEK_MAX_ORDINALS:
+        raise ValueError('ordinals must contain between 1 and 64 entries')
+    normalized = []
+    seen_ordinals = set()
+    for ordinal in ordinal_values:
+        if isinstance(ordinal, bool) or not isinstance(ordinal, int):
+            raise ValueError('each ordinal must be an int')
+        if not 0 <= ordinal < len(events):
+            raise ValueError('ordinal %d is outside the manifest events'
+                             % ordinal)
+        if ordinal in seen_ordinals:
+            raise ValueError('ordinals must be distinct')
+        seen_ordinals.add(ordinal)
+        normalized.append(ordinal)
+    if isinstance(max_bytes, bool) or not isinstance(max_bytes, int):
+        raise ValueError('max_bytes must be an int')
+    if not 0 <= max_bytes <= _SEEK_MAX_QUOTA:
+        raise ValueError('max_bytes must be between 0 and 4 MiB')
+
+    # ---- Upfront admission against whole, deduplicated block bytes -------
+    reserved = set()
+    reserved_bytes = 0
+    admitted_blocks = {}
+    admitted = set()
+    for ordinal in normalized:
+        needed = tuple(events[ordinal]['blocks'])
+        new_bytes = 0
+        for block_id in needed:
+            if block_id not in reserved:
+                new_bytes += blocks[block_id]['size']
+        if reserved_bytes + new_bytes <= max_bytes:
+            admitted.add(ordinal)
+            admitted_blocks[ordinal] = needed
+            for block_id in needed:
+                reserved.add(block_id)
+            reserved_bytes += new_bytes
+
+    # ---- Fetch every reserved block exactly once, verify before use -----
+    verified = {}
+    failed_blocks = set()
+    for block_id in sorted(reserved):
+        record = blocks[block_id]
+        offset = record['offset']
+        length = record['size']
+        digest = record['sha256']
+        try:
+            data = read_at(offset, length)
+        except OSError:
+            failed_blocks.add(block_id)
+            continue
+        if not isinstance(data, bytes) or len(data) != length:
+            failed_blocks.add(block_id)
+            continue
+        if hashlib.sha256(data).hexdigest() != digest:
+            failed_blocks.add(block_id)
+            continue
+        verified[block_id] = data
+
+    # ---- Assemble results in request order ------------------------------
+    results = []
+    for ordinal in normalized:
+        if ordinal not in admitted:
+            results.append((ordinal, SEEK_OVER_BUDGET, None))
+            continue
+        needed = admitted_blocks[ordinal]
+        if any(block_id in failed_blocks for block_id in needed):
+            results.append((ordinal, SEEK_UNAVAILABLE, None))
+            continue
+        try:
+            # blocks[] order is the builder's assembly order: header line
+            # first, then the concatenated indentation continuation lines.
+            data = b''.join(verified[block_id] for block_id in needed)
+        except KeyError:
+            results.append((ordinal, SEEK_UNAVAILABLE, None))
+            continue
+        results.append((ordinal, SEEK_OK, data))
     return tuple(results)

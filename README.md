@@ -251,6 +251,64 @@ except RelayError as error:
 
 `retention_full` is not an I/O failure: the two unpublished slots are genuinely occupied. Drain the prefix with `flush()` so the front generations become public and free their slots (retry with the loop above if the receiver is flaky), then repeat the rejected `retain` with the unchanged source. A same-body re-handover of an already retained generation always returns the same permit and never takes a new slot; different content raises `conflict` instead. The workspace keeps the total logical length of every new regular file — including unlinked-but-open files and staging temps — within 8 MiB plus 64 KiB, enough to hold one full body for each of the two slots.
 
+## Range-readable seek archive: `build_seek_archive` and `read_seek_events`
+
+A sealed log is rebuilt into one standalone archive body plus a JSON manifest. The builder parses the immutable source through a `read_at(offset, count)` callback whose requests are always in range, `1..65,536` bytes and exact-length `bytes`; cumulative requested source bytes never exceed `size` (1 byte..64 MiB). It inherits the full grammar contract (UTF-8 level headers, indented continuations, 4,096-byte physical lines, 16,384-byte events, 8,192 headers, at least one event, a trailing half line is invalid).
+
+Each event's raw bytes are split at its header boundary into at most two pieces — the exact header physical line and the concatenated continuation lines. Identical pieces are stored once as content blocks (SHA-256 keyed), so repeated stacks and byte-identical events share block numbers while every event keeps its own zero-based ordinal and source `[start, end)` range. Blocks (`1..32 KiB`, at most 16,384) are appended to the body in block order; each manifest block carries `offset`, `size` and lowercase `sha256`, and every block is referenced by at least one event. The manifest carries no log content; the body is the only data file and is published by one atomic replace after the build completes — a bad log, source read failure or write failure raises `SeekArchiveError` with `reason` `invalid_log` / `read_failed` / `write_failed`, leaves any previous destination readable and removes staging bytes.
+
+```python
+import json, os, tempfile
+from tail import build_seek_archive, read_seek_events
+
+log = (b'INFO\tincident opened\n'
+       b'  stack frame alpha\n'
+       b'  stack frame beta\n'
+       b'WARN\tsecond header\n'
+       b'  stack frame alpha\n'
+       b'  stack frame beta\n')
+
+with tempfile.TemporaryDirectory() as tmp:
+    body_path = os.path.join(tmp, 'seek.body')
+    manifest = build_seek_archive(
+        lambda o, c: log[o:o + c], body_path, size=len(log))
+
+    # 清单经标准库 JSON 保存并重新载入后即可独立使用，源不必再可访问。
+    manifest = json.loads(json.dumps(manifest))
+    body = open(body_path, 'rb').read()
+
+    def remote_read(offset, count):          # 对象存储的字节范围回调
+        return body[offset:offset + count]
+
+    # 1) 额度不足：按请求顺序做整块状预留；0 额度时全部 over_budget，
+    #    且在任何远端请求之前就完成拒绝。
+    batch = read_seek_events(manifest, remote_read, [0, 1], max_bytes=0)
+    # ((0, 'over_budget', None), (1, 'over_budget', None))
+
+    # 2) 额度足够：返回与源字节逐字节相同的事件，次序与请求一致。
+    batch = read_seek_events(manifest, remote_read, [1, 0], max_bytes=1 << 20)
+    for ordinal, status, data in batch:
+        assert status == 'ok'
+        assert data == log[manifest['events'][ordinal]['start']
+                           :manifest['events'][ordinal]['end']]
+
+    # 3) 远端某块损坏最后一个字节：依赖该块的已接纳事件 unavailable，
+    #    不依赖它的事件仍 ok；修复远端后用同一清单和查询重试即可恢复。
+    bid = manifest['events'][0]['blocks'][1]      # 事件 0 的堆栈块
+    rec = manifest['blocks'][bid]
+    damaged = bytearray(body)
+    damaged[rec['offset'] + rec['size'] - 1] ^= 0xFF
+    damaged = bytes(damaged)
+    batch = read_seek_events(
+        manifest, lambda o, c: damaged[o:o + c], [0, 1], max_bytes=1 << 20)
+    # 事件 0 依赖被改坏的堆栈块 -> ('unavailable', None)；
+    # 事件 1 引用同一份去重堆栈块 -> 同样 unavailable（本例两块共用）。
+```
+
+`read_seek_events(manifest, read_at, ordinals, *, max_bytes)` validates `ordinals` (1..64 distinct valid ordinals in priority order) and `max_bytes` (`0..4 MiB`) with `ValueError` before any remote call. Admission is decided entirely upfront: walking the request order, an event is admitted when the *not-yet-reserved* whole blocks it needs fit under `max_bytes` on top of the reserved total; an event that does not fit is `over_budget`, reserves nothing and does not block later events (a later event reusing an already reserved block only pays for its new blocks). Each reserved block is fetched exactly once as its full manifest `(offset, size)` and accepted only after exact `bytes` type, exact length and SHA-256 match. An `OSError`, malformed response or digest mismatch marks that block failed and makes every admitted event depending on it `unavailable`; independent admitted events are still assembled and returned. Decisions are never recomputed after fetch failures, and per-call caching means a repaired remote is picked up by a fresh call with the same manifest and query. The returned tuple contains `(ordinal, status, data)` in request order with statuses `ok` (exact event bytes), `over_budget` (`data=None`) or `unavailable` (`data=None`).
+
+`demo_seek.py` walks the acceptance shape in Chinese: three groups of four events sharing a three-line stack (plus a byte-identical duplicate, a multibyte event and a header-only event), a quota sitting one byte below the next event's whole-block cost, the exact reserved ranges actually requested, shared-block single requests on retry, and corruption / short-read / `OSError` boundaries with recovery. `seek_scale_worker.py` builds the specified 32 MiB scene (1,024 groups × four 8 KiB events, 2,048-byte pseudo-random-filled lines): source reads equal 32 MiB in 512 × 64 KiB requests, the body is 14 MiB and the compact manifest about 0.73 MiB (total ≈ 46% of the source, under the 52% cap), build peak RSS delta is about 3–4 MiB (cap 24 MiB), and twelve scattered events fetch exactly their 24 selected whole blocks (96 KiB) with no unselected ranges. `test_seek.py` covers the full contract including the scale worker's budgets as a subprocess assertion.
+
 ## Running the examples
 
 The synthetic demos use temporary files and real file generations. Python 3.9+ on POSIX with the standard library, no packages to install.
@@ -264,6 +322,7 @@ python3 -I measure_evidence.py # 48 MiB export: read budget and peak RSS
 python3 -I demo_replica.py     # archive replica: verified reads, repair and crash recovery, in Chinese
 python3 -I demo_trace.py       # clock calibration, timeout correlation and scale budgets, in Chinese
 python3 -I demo_relay.py       # archive relay: source recycling, hard-exit reopen and workspace budget, in Chinese
+python3 -I demo_seek.py        # seek archive: quota boundary, bad-block/short-read/OSError and 32 MiB scale, in Chinese
 ```
 
-The acceptance tests in `test_rotation.py` cover rename/unlink handoff, hard-link duplicate detection, atomic failed scans, cross-lane retention and a measured ~48 MiB backlog (peak RSS delta, descriptor count and temporary-data volume are printed). The tests in `test_evidence.py` cover damaged-vs-lossless coverage, resynchronisation across gaps, all four incident dispositions, quota and retry semantics, temporary-file cleanup and the read/RSS budgets on a ~48 MiB snapshot. The tests in `test_replica.py` cover whole-block verification past the requested slice, every backup failure mode, atomic multi-block repair, `before_commit` rollback, and hard-exit recovery across real subprocesses (`replica_worker.py`) on a ~24 MiB archive, including the workspace byte budget. The tests in `test_trace.py` cover probe intersection and contradiction reporting, an independent brute-force oracle over every feasible offset combination (including same-time tie-breaking, closed window/gap endpoints, the stable same-source-gap match and the calibration-driven flip), `read_failed` atomicity and retry, plus the three-source 65,536-position scale run with its 210,000-read and 12 MiB RSS budgets.
+The acceptance tests in `test_rotation.py` cover rename/unlink handoff, hard-link duplicate detection, atomic failed scans, cross-lane retention and a measured ~48 MiB backlog (peak RSS delta, descriptor count and temporary-data volume are printed). The tests in `test_evidence.py` cover damaged-vs-lossless coverage, resynchronisation across gaps, all four incident dispositions, quota and retry semantics, temporary-file cleanup and the read/RSS budgets on a ~48 MiB snapshot. The tests in `test_replica.py` cover whole-block verification past the requested slice, every backup failure mode, atomic multi-block repair, `before_commit` rollback, and hard-exit recovery across real subprocesses (`replica_worker.py`) on a ~24 MiB archive, including the workspace byte budget. The tests in `test_trace.py` cover probe intersection and contradiction reporting, an independent brute-force oracle over every feasible offset combination (including same-time tie-breaking, closed window/gap endpoints, the stable same-source-gap match and the calibration-driven flip), `read_failed` atomicity and retry, plus the three-source 65,536-position scale run with its 210,000-read and 12 MiB RSS budgets. The tests in `test_seek.py` cover the seek-archive manifest contract and JSON reopen, every original byte including the duplicate and multibyte events, shuffled batches, the upfront whole-block quota decision and the one-byte boundary, per-block single requests with shared blocks, corruption/short-read/`OSError` availability boundaries and recovery, build error reasons with destination preservation and temp cleanup, argument validation before any request, and the 32 MiB scale worker's 52% storage, exact source-read and 24 MiB RSS budgets.
